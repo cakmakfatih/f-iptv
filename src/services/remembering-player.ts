@@ -108,7 +108,7 @@ export class RememberingPlayer extends Player {
   private frameProgress = new FrameProgress();
   private resetFrameProgress = () => this.frameProgress.reset();
   private checkPlayingVideo = () => {
-    if (this.recovery?.mode === 'play' && this.usesShaka() && !this.video.ownerDocument?.hidden) this.checkPlaybackRecovery();
+    if (this.recovery?.mode === 'play' && this.recovery.source.live && this.usesShaka() && !this.video.ownerDocument?.hidden) this.checkPlaybackRecovery();
   };
 
   constructor(options: PlayerOptions = {}) {
@@ -265,7 +265,7 @@ export class RememberingPlayer extends Player {
     }
     if (mode === 'play' && (state === PlayerState.PLAYING || state === PlayerState.BUFFERING) && !this.video.paused && !this.video.seeking
         && Number.isFinite(time) && time > recovery.position + 0.05) {
-      const frames = this.usesShaka() ? this.frameProgress.sample(this.video, now) : undefined;
+      const frames = recovery.source.live && this.usesShaka() ? this.frameProgress.sample(this.video, now) : undefined;
       if (frames?.frozenAt != null) {
         super.pause();
         if (retry && now >= retry.deadline) {

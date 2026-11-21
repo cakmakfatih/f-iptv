@@ -45,17 +45,17 @@ function fixture(engineName = 'fixture') {
   };
 }
 
-test('Shaka retries from the last rendered frame when audio keeps advancing', async context => {
+test('Shaka retries live playback when audio advances without new frames', async context => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const f = fixture('shaka');
-  const url = 'https://media.test/series/frozen.m3u8';
+  const url = 'https://media.test/live/frozen.m3u8';
   const audio = [{ id: 'en', lang: 'en', label: 'Original', isDefault: true }, { id: 'tr', lang: 'tr', label: 'Türkçe' }];
   let frames = 30;
   let dropped = 0;
   let stoppedAt = null;
   Object.assign(f.video, { videoWidth: 1280, readyState: 4, getVideoPlaybackQuality: () => ({ totalVideoFrames: frames, droppedVideoFrames: dropped }) });
   try {
-    await f.player.cue({ url, type: 'hls', metadata: { kind: 'series', audio } }, 20);
+    await f.player.cue({ url, type: 'hls', live: true, metadata: { kind: 'live', audio } }, 20);
     f.player.setAudioTrack('tr');
     f.player.startupComplete = true;
     await f.player.play();
@@ -76,12 +76,41 @@ test('Shaka retries from the last rendered frame when audio keeps advancing', as
     f.video.dispatchEvent(new Event('timeupdate'));
     await settle();
     assert.equal(stoppedAt, 27, 'audio is paused before reopening');
-    assert.deepEqual(f.starts, [{ url, position: 20 }, { url, position: 26 }]);
+    assert.deepEqual(f.starts, [{ url, position: 20 }, { url, position: 0 }]);
     assert.equal(f.activeAudio?.id, 'tr');
     assert.equal(f.player.error.peek(), null);
   } finally {
     f.player.destroy();
     data.delete('f-iptv-track-preferences');
+  }
+});
+
+test('Shaka keeps film and series playback running when frame counters do not advance', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  for (const kind of ['vod', 'series']) {
+    const f = fixture('shaka');
+    const url = `https://media.test/${kind}/test.m3u8`;
+    Object.assign(f.video, {
+      videoWidth: 1280,
+      readyState: 4,
+      getVideoPlaybackQuality: () => ({ totalVideoFrames: 30, droppedVideoFrames: 0 }),
+    });
+    try {
+      await f.player.cue({ url, type: 'hls', metadata: { kind } }, 20);
+      f.player.startupComplete = true;
+      await f.player.play();
+      f.video.paused = false;
+      f.video.dispatchEvent(new Event('playing'));
+      f.video.currentTime = 21;
+      f.player.checkPlaybackRecovery();
+      context.mock.timers.tick(1000);
+      f.video.currentTime = 22;
+      f.video.dispatchEvent(new Event('timeupdate'));
+      await settle();
+      assert.deepEqual(f.starts, [{ url, position: 20 }]);
+    } finally {
+      f.player.destroy();
+    }
   }
 });
 
