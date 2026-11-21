@@ -1,9 +1,7 @@
-import { Player, PlayerState, activeCues, loadPrefs, type PlayerOptions, type PlayerErrorInfo, type CaptionTrack, type VideoSource, type VttCue } from 'zapkit-tv/player';
+import { Player, PlayerState, loadPrefs, type PlayerOptions, type PlayerErrorInfo, type CaptionTrack, type VideoSource } from 'zapkit-tv/player';
 import { t } from '../i18n';
 import { trackLanguage } from './player-tracks';
 import { vodSource } from './media';
-import { activeShakaEngines, SHAKA_CAPTIONS_CHANGED } from './shaka-engine';
-import { FrameProgress } from './frame-progress';
 
 type Choice = { type: 'original' } | { type: 'language' | 'label'; value: string };
 type Preferences = { audio: Choice | null; captions: Choice | 'off' | null };
@@ -105,24 +103,13 @@ export class RememberingPlayer extends Player {
   private startup: { abort: AbortController; pending: Promise<void> } | null = null;
   private startupComplete = false;
   private recovery: PlaybackRecovery | null = null;
-  private frameProgress = new FrameProgress();
-  private resetFrameProgress = () => this.frameProgress.reset();
-  private checkPlayingVideo = () => {
-    if (this.recovery?.mode === 'play' && this.recovery.source.live && this.usesShaka() && !this.video.ownerDocument?.hidden) this.checkPlaybackRecovery();
-  };
 
   constructor(options: PlayerOptions = {}) {
     super(options);
     // The app restores semantic track preferences; disable the SDK's separate language restore.
     (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
-    this.video.addEventListener(SHAKA_CAPTIONS_CHANGED, this.updateShakaCaptions);
-    this.video.addEventListener('seeking', this.resetFrameProgress);
-    this.video.addEventListener('pause', this.resetFrameProgress);
-    this.video.addEventListener('timeupdate', this.checkPlayingVideo);
-    this.video.ownerDocument?.addEventListener('visibilitychange', this.resetFrameProgress);
     this.preferenceCleanups = [
       this.on('onVideoDataChange', source => {
-        this.frameProgress.reset();
         this.cancelStartup();
         this.startupComplete = false;
         const kind = source?.metadata?.kind;
@@ -193,7 +180,7 @@ export class RememberingPlayer extends Player {
     }
     const source = this.source.peek();
     const kind = source?.metadata?.kind;
-    if (this.startupComplete || !this.usesShaka() || source?.live || (kind !== 'vod' && kind !== 'series')) {
+    if (this.startupComplete || this.engineName.peek() !== 'hls.js' || source?.live || (kind !== 'vod' && kind !== 'series')) {
       this.cancelStartup();
       return super.play();
     }
@@ -202,7 +189,7 @@ export class RememberingPlayer extends Player {
     const pending = waitForStartupBuffer(this.video, this.currentTime.peek(), abort.signal).then(() => {
       if (this.startup?.abort !== abort) return;
       this.startup = null;
-      if (!this.usesShaka()) return;
+      if (this.engineName.peek() !== 'hls.js') return;
       this.startupComplete = true;
       return super.play();
     });
@@ -224,13 +211,11 @@ export class RememberingPlayer extends Player {
 
   stop(): void {
     this.recovery = null;
-    this.frameProgress.reset();
     this.cancelStartup();
     super.stop();
   }
 
   private markPlaybackPaused(): void {
-    this.frameProgress.reset();
     const recovery = this.recovery;
     if (!recovery) return;
     const time = this.video.currentTime;
@@ -265,22 +250,9 @@ export class RememberingPlayer extends Player {
     }
     if (mode === 'play' && (state === PlayerState.PLAYING || state === PlayerState.BUFFERING) && !this.video.paused && !this.video.seeking
         && Number.isFinite(time) && time > recovery.position + 0.05) {
-      const frames = recovery.source.live && this.usesShaka() ? this.frameProgress.sample(this.video, now) : undefined;
-      if (frames?.frozenAt != null) {
-        super.pause();
-        if (retry && now >= retry.deadline) {
-          this.finishPlaybackRecovery(recovery);
-          return;
-        }
-        recovery.position = frames.frozenAt;
-        recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null,
-          error: { code: 'decode', message: t('player.stalled'), fatal: true } };
-        void this.reopenPlayback(recovery, 'play');
-        return;
-      }
       recovery.position = time;
       recovery.lastProgressAt = now;
-      if (retry && frames?.advancing !== false) {
+      if (retry) {
         retry.progressFrom ??= time;
         if (time >= retry.progressFrom + 5) recovery.retry = null;
       }
@@ -293,7 +265,7 @@ export class RememberingPlayer extends Player {
     let playbackLimit = PLAYBACK_STALL_MS;
     if (recovery.source.live) {
       playbackLimit = recovery.position > 0
-        ? this.usesShaka() ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
+        ? this.engineName.peek() === 'hls.js' ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
         : LIVE_STARTUP_STALL_MS;
     }
     const stallLimit = retry ? RETRY_STALL_MS : mode === 'seek' ? SEEK_STALL_MS : playbackLimit;
@@ -310,7 +282,6 @@ export class RememberingPlayer extends Player {
 
   private reopenPlayback(recovery: PlaybackRecovery, mode: RecoveryMode): Promise<void> {
     const now = Date.now();
-    this.frameProgress.reset();
     const position = recovery.source.live ? 0 : recovery.position;
     const retry = recovery.retry && { ...recovery.retry, nextAt: null, progressFrom: null };
     this.recovery = { ...recovery, position, mode, lastProgressAt: now, retry, pausedAt: mode === 'seek' ? now : null };
@@ -372,27 +343,7 @@ export class RememberingPlayer extends Player {
     this.captionTarget = id;
     this.choices.captions = track ? choice(track) : 'off';
     this.saveChoices();
-    await this.applyCaptionTrack(id);
-  }
-
-  private usesShaka(): boolean {
-    return this.engineName.peek() === 'shaka' && !activeShakaEngines.get(this.video)?.usingNative;
-  }
-
-  private updateShakaCaptions = (): void => {
-    if (!this.captionTrack.peek()?.id.startsWith('shaka:')) return;
-    const cues = activeShakaEngines.get(this.video)?.captionCues ?? [];
-    // Feed Shaka's timed cues to the same Zapkit renderer used by sidecar captions.
-    (this as unknown as { captionCues: VttCue[] }).captionCues = cues;
-    const visible = activeCues(cues, this.video.currentTime);
-    const previous = this.cues.peek();
-    if (visible.length !== previous.length || visible.some((cue, i) => cue !== previous[i])) this.cues.value = visible;
-  };
-
-  private async applyCaptionTrack(id: string | null): Promise<void> {
-    if (!id?.startsWith('shaka:')) activeShakaEngines.get(this.video)?.hideCaptions();
     await super.setCaptionTrack(id);
-    this.updateShakaCaptions();
   }
 
   private scheduleRestore(): void {
@@ -415,19 +366,13 @@ export class RememberingPlayer extends Player {
     if (this.captionTarget === id) return;
     this.captionTarget = id;
     const version = this.captionVersion;
-    await this.applyCaptionTrack(id);
+    await super.setCaptionTrack(id);
     if (version === this.captionVersion && selected && !this.captionTrack.peek()) {
-      await this.applyCaptionTrack(fallback && fallback.id !== id ? fallback.id : null);
+      await super.setCaptionTrack(fallback && fallback.id !== id ? fallback.id : null);
     }
   }
 
   destroy(): void {
-    this.video.removeEventListener(SHAKA_CAPTIONS_CHANGED, this.updateShakaCaptions);
-    this.video.removeEventListener('seeking', this.resetFrameProgress);
-    this.video.removeEventListener('pause', this.resetFrameProgress);
-    this.video.removeEventListener('timeupdate', this.checkPlayingVideo);
-    this.video.ownerDocument?.removeEventListener('visibilitychange', this.resetFrameProgress);
-    this.frameProgress.reset();
     this.recovery = null;
     this.cancelStartup();
     this.episodeRequest++;

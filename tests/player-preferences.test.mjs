@@ -45,75 +45,6 @@ function fixture(engineName = 'fixture') {
   };
 }
 
-test('Shaka retries live playback when audio advances without new frames', async context => {
-  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
-  const f = fixture('shaka');
-  const url = 'https://media.test/live/frozen.m3u8';
-  const audio = [{ id: 'en', lang: 'en', label: 'Original', isDefault: true }, { id: 'tr', lang: 'tr', label: 'Türkçe' }];
-  let frames = 30;
-  let dropped = 0;
-  let stoppedAt = null;
-  Object.assign(f.video, { videoWidth: 1280, readyState: 4, getVideoPlaybackQuality: () => ({ totalVideoFrames: frames, droppedVideoFrames: dropped }) });
-  try {
-    await f.player.cue({ url, type: 'hls', live: true, metadata: { kind: 'live', audio } }, 20);
-    f.player.setAudioTrack('tr');
-    f.player.startupComplete = true;
-    await f.player.play();
-    f.video.paused = false;
-    f.video.dispatchEvent(new Event('playing'));
-    f.video.currentTime = 21;
-    f.player.checkPlaybackRecovery();
-    context.mock.timers.tick(5000);
-    f.video.currentTime = 26;
-    frames += 50;
-    f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 1, 'rendered frames reset the detector');
-    f.video.pause = () => { if (!f.video.paused) stoppedAt = f.video.currentTime; f.video.paused = true; };
-    context.mock.timers.tick(1000);
-    f.video.currentTime = 27;
-    frames += 30;
-    dropped += 30;
-    f.video.dispatchEvent(new Event('timeupdate'));
-    await settle();
-    assert.equal(stoppedAt, 27, 'audio is paused before reopening');
-    assert.deepEqual(f.starts, [{ url, position: 20 }, { url, position: 0 }]);
-    assert.equal(f.activeAudio?.id, 'tr');
-    assert.equal(f.player.error.peek(), null);
-  } finally {
-    f.player.destroy();
-    data.delete('f-iptv-track-preferences');
-  }
-});
-
-test('Shaka keeps film and series playback running when frame counters do not advance', async context => {
-  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
-  for (const kind of ['vod', 'series']) {
-    const f = fixture('shaka');
-    const url = `https://media.test/${kind}/test.m3u8`;
-    Object.assign(f.video, {
-      videoWidth: 1280,
-      readyState: 4,
-      getVideoPlaybackQuality: () => ({ totalVideoFrames: 30, droppedVideoFrames: 0 }),
-    });
-    try {
-      await f.player.cue({ url, type: 'hls', metadata: { kind } }, 20);
-      f.player.startupComplete = true;
-      await f.player.play();
-      f.video.paused = false;
-      f.video.dispatchEvent(new Event('playing'));
-      f.video.currentTime = 21;
-      f.player.checkPlaybackRecovery();
-      context.mock.timers.tick(1000);
-      f.video.currentTime = 22;
-      f.video.dispatchEvent(new Event('timeupdate'));
-      await settle();
-      assert.deepEqual(f.starts, [{ url, position: 20 }]);
-    } finally {
-      f.player.destroy();
-    }
-  }
-});
-
 test('a stalled resumed episode retries within a bounded window at the last played position', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const f = fixture('native');
@@ -239,7 +170,7 @@ test('an expired segment and a refused session both retry before showing the pan
 
 test('a live stall retries at the live edge and a user pause cancels scheduled retries', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
-  const f = fixture('shaka');
+  const f = fixture('hls.js');
   const url = 'https://media.test/live.m3u8';
   try {
     await f.player.load({ url, live: true, type: 'hls', metadata: { kind: 'live' } });
@@ -273,7 +204,7 @@ function ranges(...pairs) {
 }
 
 test('HLS episodes wait for a contiguous buffer at their resume point before autoplay', async () => {
-  const f = fixture('shaka');
+  const f = fixture('hls.js');
   try {
     await f.player.load({ url: 'https://media.test/episode.m3u8', type: 'hls', metadata: { kind: 'series' } }, 30);
     f.video.buffered = ranges([0, 8], [30, 32], [34, 39]);
@@ -288,7 +219,7 @@ test('HLS episodes wait for a contiguous buffer at their resume point before aut
 });
 
 test('switching from an HLS episode to live cancels the pending VOD autoplay', async () => {
-  const f = fixture('shaka');
+  const f = fixture('hls.js');
   try {
     await f.player.load({ url: 'https://media.test/episode.m3u8', type: 'hls', metadata: { kind: 'series' } });
     const pending = f.player.play();
