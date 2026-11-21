@@ -124,7 +124,7 @@ export class ShakaEngine implements Engine {
       }),
     };
     player.configure({
-      manifest: { retryParameters: retry },
+      manifest: { retryParameters: retry, hls: { disableCodecGuessing: !!source.live } },
       streaming,
       textDisplayFactory: () => {
         const display = new CaptionBuffer(cues => {
