@@ -8,10 +8,9 @@ import { AllEpisodesButton, GoLiveButton, NextEpisodeButton, PlaylistPosition, U
 import { t, type Key } from '../i18n';
 import { playerEngine } from '../services/player-engine';
 import { RememberingPlayer } from '../services/remembering-player';
-import { isLegacyTv } from '../services/device';
 
 export type WatchState =
-  | { kind: 'live'; channels: LiveChannel[]; index: number }
+  | { kind: 'live'; channels: LiveChannel[]; index: number; handoffDelayMs?: number; handoffPlayer?: RememberingPlayer }
   | { kind: 'vod'; movie: any; startTime?: number }
   | { kind: 'series'; seriesId: string; seriesName: string; episodeId: string; cover: string; startTime?: number; info?: any };
 
@@ -80,8 +79,9 @@ function progressFor(src: VideoSource, pos: number, d: number) {
 
 export function Watch({ router, state }: RouteProps) {
   const ws = state as WatchState | undefined;
+  const borrowedPlayer = ws?.kind === 'live' ? ws.handoffPlayer : undefined;
   const player = useMemo(
-    () => new RememberingPlayer({
+    () => borrowedPlayer ?? new RememberingPlayer({
       engines: [playerEngine],
       autoAdvance: !!ws && ws.kind === 'series',
       autoAdvanceDelay: 10,
@@ -110,12 +110,22 @@ export function Watch({ router, state }: RouteProps) {
     lastSaved.current = Date.now();
   };
 
-  const start = async () => {
+  const start = async (isCancelled: () => boolean) => {
     if (!ws) return router.back();
     setLoading(true);
     try {
       if (ws.kind === 'live') {
-        await player.loadPlaylist(ws.channels.map(liveSource), ws.index);
+        const list = ws.channels.map(liveSource);
+        if (borrowedPlayer && borrowedPlayer.source.peek()?.id === list[ws.index]?.id) {
+          borrowedPlayer.attachPlaylist(list, ws.index);
+          if (borrowedPlayer.video.paused && !borrowedPlayer.error.peek()?.fatal) void borrowedPlayer.play();
+        } else {
+          if (ws.handoffDelayMs && ws.handoffDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, ws.handoffDelayMs));
+            if (isCancelled()) return;
+          }
+          await player.loadPlaylist(list, ws.index);
+        }
       } else if (ws.kind === 'vod') {
         const m = ws.movie;
         const streamId = String(m.stream_id);
@@ -127,9 +137,11 @@ export function Watch({ router, state }: RouteProps) {
           poster: api.normalizeImageUrl(m.stream_icon) || undefined,
           metadata: { kind: 'vod', streamId },
         });
+        if (isCancelled()) return;
         await player.load(src, ws.startTime ?? (saved ? saved.currentTime : 0));
       } else {
         const info = ws.info || (await api.getSeriesInfo(ws.seriesId));
+        if (isCancelled()) return;
         const cover = ws.cover || (info && info.info && info.info.cover) || api.getCachedCover(ws.seriesId);
         const list = seriesPlaylist(ws.seriesId, ws.seriesName, info, cover);
         if (!list.length) {
@@ -140,13 +152,14 @@ export function Watch({ router, state }: RouteProps) {
         await player.loadPlaylist(list, idx, ws.startTime ?? list[idx].startTime);
       }
     } finally {
-      setLoading(false);
+      if (!isCancelled()) setLoading(false);
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     playback.active = true;
-    start();
+    void start(() => cancelled);
 
     const offs = [
       player.on('onVideoDataChange', (src) => {
@@ -179,10 +192,15 @@ export function Watch({ router, state }: RouteProps) {
     }, 1000);
 
     return () => {
+      cancelled = true;
       clearInterval(timer);
       offs.forEach((off) => off());
       save();
-      player.destroy();
+      if (borrowedPlayer) {
+        borrowedPlayer.video.style.objectFit = '';
+      } else {
+        player.destroy();
+      }
       playback.active = false;
       setTimeout(() => api.refreshIfStale(), 2500);
     };
@@ -223,7 +241,7 @@ export function Watch({ router, state }: RouteProps) {
     <div className={['screen-watch', 'screen-watch--' + kind]}>
       <VideoPlayer
         player={player}
-        unmountHiddenControls={isLegacyTv}
+        unmountHiddenControls
         seekBurstStep={30}
         strings={playerStrings(kind)}
         // Series have their own labelled "Next episode" button, so the built-in previous/next ones are left out.

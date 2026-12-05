@@ -6,8 +6,11 @@ const data = new Map();
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, String(value)),
 } });
-const bundle = await build({ entryPoints: ['src/services/remembering-player.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
-const { RememberingPlayer } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const bundle = await build({
+  stdin: { contents: "export { RememberingPlayer } from './src/services/remembering-player'; export { setHlsConstructor } from 'zapkit-tv/player';", resolveDir: process.cwd() },
+  bundle: true, platform: 'node', format: 'esm', write: false,
+});
+const { RememberingPlayer, setHlsConstructor } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 const settle = () => new Promise(resolve => setTimeout(resolve, 15));
 
 function fixture(engineName = 'fixture') {
@@ -24,7 +27,7 @@ function fixture(engineName = 'fixture') {
   const player = new RememberingPlayer({ video, pauseWhenHidden: false, gapJumping: false, engines: [() => ({
     name: engineName, async load(_video, source, _start, cb) {
       callbacks = cb;
-      starts.push({ url: source.url, position: _start });
+      starts.push({ url: source.url, position: _start, preferHlsJs: !!source.metadata?.preferHlsJs });
       cb.audioTracks(source.metadata.audio || []);
       activeAudio = source.metadata.audio?.find(track => track.isDefault) || source.metadata.audio?.[0] || null;
       cb.audioTrack(activeAudio);
@@ -74,7 +77,7 @@ test('a stalled resumed episode retries within a bounded window at the last play
     context.mock.timers.tick(26000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.deepEqual(f.starts, [{ url, position: 20 }, { url, position: 44 }]);
+    assert.deepEqual(f.starts.map(({ url: u, position }) => ({ url: u, position })), [{ url, position: 20 }, { url, position: 44 }]);
 
     context.mock.timers.tick(10000);
     f.player.checkPlaybackRecovery();
@@ -87,7 +90,8 @@ test('a stalled resumed episode retries within a bounded window at the last play
     assert.equal(f.starts.length, 3, 'an unsuccessful recovery stops after the retry window');
     assert.equal(f.player.error.peek()?.fatal, true, 'the retry panel can now open');
     await f.player.retryPlayback();
-    assert.deepEqual(f.starts.at(-1), { url, position: 44 });
+    assert.equal(f.starts.at(-1).url, url);
+    assert.equal(f.starts.at(-1).position, 44);
   } finally { f.player.destroy(); }
 });
 
@@ -104,7 +108,7 @@ test('resuming after an extended pause opens a fresh session before playing stal
     f.player.pause();
     context.mock.timers.tick(120000);
     await f.player.play();
-    assert.deepEqual(f.starts, [{ url, position: 20 }, { url, position: 42 }]);
+    assert.deepEqual(f.starts.map(({ url: u, position }) => ({ url: u, position })), [{ url, position: 20 }, { url, position: 42 }]);
     assert.equal(titleChanges, 1);
     assert.equal(f.player.duration.peek(), 100);
   } finally { f.player.destroy(); }
@@ -124,7 +128,8 @@ test('a seek while paused renews the playlist at the target and shows Retry when
     context.mock.timers.tick(16000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.deepEqual(f.starts.at(-1), { url, position: 60 });
+    assert.equal(f.starts.at(-1).url, url);
+    assert.equal(f.starts.at(-1).position, 60);
     assert.equal(f.starts.length, 2);
     assert.equal(f.playCalls, 1, 'seeking keeps the video paused');
     context.mock.timers.tick(30000);
@@ -153,7 +158,8 @@ test('an expired segment and a refused session both retry before showing the pan
     context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.deepEqual(f.starts.at(-1), { url, position: 42 });
+    assert.equal(f.starts.at(-1).url, url);
+    assert.equal(f.starts.at(-1).position, 42);
     assert.equal(f.starts.length, 2);
 
     f.fail({ code: 'network', status: 403, message: 'Connection refused', fatal: true });
@@ -168,7 +174,7 @@ test('an expired segment and a refused session both retry before showing the pan
   } finally { f.player.destroy(); }
 });
 
-test('a live stall retries at the live edge and a user pause cancels scheduled retries', async (context) => {
+test('a live stall bridges buffered holes gently, retries at the live edge after 12s, and cancels on pause', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const f = fixture('hls.js');
   const url = 'https://media.test/live.m3u8';
@@ -180,11 +186,20 @@ test('a live stall retries at the live edge and a user pause cancels scheduled r
     f.player.checkPlaybackRecovery();
     f.video.dispatchEvent(new Event('waiting'));
 
-    context.mock.timers.tick(24000);
+    // Buffered hole ahead: nudges across the gap after 2s without reopening the stream.
+    f.video.buffered = ranges([495, 500], [500.6, 508]);
+    context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 1, 'a delayed live segment keeps the current session');
+    assert.ok(Math.abs(f.video.currentTime - 500.65) < 1e-6);
+    assert.equal(f.starts.length, 1, 'bridging a buffered hole keeps the active stream');
 
-    context.mock.timers.tick(6000);
+    // No further buffered ranges ahead: waits 12s before reopening at the live edge.
+    f.video.buffered = ranges([495, 500.65]);
+    context.mock.timers.tick(9000);
+    f.player.checkPlaybackRecovery();
+    assert.equal(f.starts.length, 1, 'a brief network pause keeps the current session');
+
+    context.mock.timers.tick(3000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
     assert.equal(f.starts.length, 2);
@@ -196,6 +211,50 @@ test('a live stall retries at the live edge and a user pause cancels scheduled r
     context.mock.timers.tick(35000);
     f.player.checkPlaybackRecovery();
     assert.equal(f.starts.length, 2);
+  } finally { f.player.destroy(); }
+});
+
+test('a live stream that cannot start in native mode falls back to hls.js on retry', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  setHlsConstructor({ isSupported: () => true });
+  const f = fixture('native');
+  const url = 'https://media.test/live.m3u8';
+  try {
+    await f.player.load({ url, live: true, type: 'hls', metadata: { kind: 'live' } });
+    f.video.paused = false;
+    assert.equal(f.starts[0].preferHlsJs, false);
+
+    // Native fails before producing any playback progress.
+    f.fail({ code: 'decode', message: 'Unsupported native live stream', fatal: true });
+    assert.equal(f.player.error.peek(), null);
+    context.mock.timers.tick(2000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.starts[1].preferHlsJs, true);
+  } finally {
+    f.player.destroy();
+    setHlsConstructor(null);
+  }
+});
+
+test('attachPlaylist adopts an active live preview session without reopening the stream', async () => {
+  const f = fixture('native');
+  const ch1 = { id: 'live_1', url: 'https://media.test/live/1.m3u8', live: true, type: 'hls', metadata: { kind: 'live', streamId: '1' } };
+  const ch2 = { id: 'live_2', url: 'https://media.test/live/2.m3u8', live: true, type: 'hls', metadata: { kind: 'live', streamId: '2' } };
+  try {
+    await f.player.load(ch1);
+    assert.equal(f.starts.length, 1);
+
+    f.player.attachPlaylist([ch1, ch2], 0);
+    assert.equal(f.starts.length, 1, 'handing off to fullscreen does not reopen the active stream');
+    assert.equal(f.player.playlistIndex.peek(), 0);
+    assert.equal(f.player.hasNext(), true);
+
+    await f.player.nextVideo();
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.starts[1].url, ch2.url);
+    assert.equal(f.player.playlistIndex.peek(), 1);
   } finally { f.player.destroy(); }
 });
 

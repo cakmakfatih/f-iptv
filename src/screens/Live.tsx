@@ -9,6 +9,8 @@ import { CategoryList, EmptyState, HintBar, Loading, ScreenHeader, useStartFocus
 
 const ALL = 'all';
 const PREVIEW_DELAY = 650;
+// Let single-connection Xtream servers close the preview socket before fullscreen opens.
+const LIVE_HANDOFF_DELAY_MS = 350;
 
 function PreviewState({ player }: { player: Player }) {
   const state = useSignalValue(player.state);
@@ -43,8 +45,10 @@ export function Live({ router, entry }: RouteProps) {
   const [channels, setChannels] = useState<LiveChannel[] | null>(null);
   const [current, setCurrent] = useState<LiveChannel | null>(null);
   const preview = useMemo(() => new RememberingPlayer({
-    engines: [playerEngine], autoAdvance: false, persistPrefs: true, gapJumping: false,
+    engines: [playerEngine], autoAdvance: false, persistPrefs: true, gapJumping: false, preferNativeTimeUpdates: true,
   }), []);
+  const previewScreen = useRef<HTMLDivElement>(null);
+  const handedOff = useRef(false);
   const catTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeq = useRef(0);
@@ -68,6 +72,11 @@ export function Live({ router, entry }: RouteProps) {
     });
   };
 
+  const reattachPreviewVideo = () => {
+    const surface = previewScreen.current?.querySelector('.preview__surface');
+    if (surface && preview.video.parentNode !== surface) surface.appendChild(preview.video);
+  };
+
   const startPreview = (ch: LiveChannel | null) => {
     if (previewTimer.current) clearTimeout(previewTimer.current);
     if (!ch) return;
@@ -75,6 +84,7 @@ export function Live({ router, entry }: RouteProps) {
       if (router.current !== entry) return;
       const id = String(ch.stream_id);
       if (previewing.current === id) return;
+      reattachPreviewVideo();
       previewing.current = id;
       preview.load(liveSource(ch)).catch(() => {});
     }, PREVIEW_DELAY);
@@ -91,10 +101,29 @@ export function Live({ router, entry }: RouteProps) {
   useEffect(() => {
     loadCats();
     loadChannels(ALL);
-    // Pause the preview while another screen (the fullscreen player) is on top.
+    // Keep the preview session alive when handed off to fullscreen Watch, and reclaim it on Back.
     const unsub = router.subscribe(() => {
-      if (router.current !== entry) stopPreview();
-      else startPreview(currentRef.current);
+      if (router.current === entry) {
+        if (handedOff.current) {
+          handedOff.current = false;
+          reattachPreviewVideo();
+          const active = preview.source.peek();
+          const cur = currentRef.current;
+          if (cur && active && active.id === 'live_' + cur.stream_id && !preview.error.peek()?.fatal) {
+            previewing.current = String(cur.stream_id);
+            if (preview.video.paused) void preview.play().catch(() => {});
+            return;
+          }
+          previewing.current = null;
+          preview.stop();
+        }
+        startPreview(currentRef.current);
+      } else if (handedOff.current && router.current?.path === '/watch') {
+        return;
+      } else {
+        handedOff.current = false;
+        stopPreview();
+      }
     });
     const recoveryTimer = setInterval(() => {
       if (router.current === entry) preview.checkPlaybackRecovery();
@@ -129,8 +158,17 @@ export function Live({ router, entry }: RouteProps) {
   const watch = (ch: LiveChannel | null) => {
     if (!ch || !channels) return;
     const index = Math.max(0, channels.findIndex((c) => c.stream_id === ch.stream_id));
+    const active = preview.source.peek();
+    const canHandoff = !!active && active.id === 'live_' + ch.stream_id && !preview.error.peek()?.fatal;
+    if (canHandoff) {
+      if (previewTimer.current) clearTimeout(previewTimer.current);
+      handedOff.current = true;
+      router.navigate('/watch', { state: { kind: 'live', channels, index, handoffPlayer: preview } });
+      return;
+    }
+    const hadPreview = !!previewing.current;
     stopPreview();
-    router.navigate('/watch', { state: { kind: 'live', channels, index } });
+    router.navigate('/watch', { state: { kind: 'live', channels, index, handoffDelayMs: hadPreview ? LIVE_HANDOFF_DELAY_MS : 0 } });
   };
 
   const channelNo = current && channels ? channels.findIndex((c) => c.stream_id === current.stream_id) + 1 : 0;
@@ -184,7 +222,7 @@ export function Live({ router, entry }: RouteProps) {
         )}
       </section>
       <aside className="preview">
-        <div className="preview__screen">
+        <div ref={previewScreen} className="preview__screen">
           <PlayerContext.Provider value={preview}>
             <PlayerSurface className="preview__surface" />
           </PlayerContext.Provider>

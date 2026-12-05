@@ -88,19 +88,100 @@ class TvNativeEngine extends NativeEngine {
   }
 }
 
+const MEDIA_RECOVERY_RESET_MS = 30000;
+const MEDIA_RECOVERY_COOLDOWN_MS = 2000;
+const MAX_MEDIA_RECOVERIES = 3;
+
+interface RecoverableHls {
+  recoverMediaError(): void;
+  swapAudioCodec?(): void;
+}
+
 class LocalizedHlsEngine extends HlsJsEngine {
+  private mediaRecoveriesInWindow = 0;
+  private lastMediaRecoveryAt = 0;
+
   async load(video: HTMLVideoElement, source: VideoSource, startTime: number | undefined, cb: EngineCallbacks): Promise<void> {
+    this.mediaRecoveriesInWindow = 0;
+    this.lastMediaRecoveryAt = 0;
     const hints = source.metadata?.hlsTracks as ReturnType<typeof hlsRenditions> | undefined;
-    return super.load(video, source, startTime, localizedCallbacks(cb, hints?.audio || [], hints?.captions || []));
+    const localized = localizedCallbacks(cb, hints?.audio || [], hints?.captions || []);
+    return super.load(video, source, startTime, {
+      ...localized,
+      error: info => {
+        if (info.fatal && info.code === 'decode' && this.recoverMedia()) return;
+        localized.error(info);
+      },
+    });
+  }
+
+  private recoverMedia(): boolean {
+    const hls = (this as unknown as { hls?: RecoverableHls | null }).hls;
+    if (!hls || typeof hls.recoverMediaError !== 'function') return false;
+    const now = Date.now();
+    if (this.lastMediaRecoveryAt && now - this.lastMediaRecoveryAt >= MEDIA_RECOVERY_RESET_MS) {
+      this.mediaRecoveriesInWindow = 0;
+    }
+    if (this.mediaRecoveriesInWindow >= MAX_MEDIA_RECOVERIES) return false;
+    if (this.lastMediaRecoveryAt && now - this.lastMediaRecoveryAt < MEDIA_RECOVERY_COOLDOWN_MS) return false;
+    this.mediaRecoveriesInWindow++;
+    this.lastMediaRecoveryAt = now;
+    if (this.mediaRecoveriesInWindow === 2 && typeof hls.swapAudioCodec === 'function') {
+      hls.swapAudioCodec();
+    }
+    hls.recoverMediaError();
+    return true;
+  }
+
+  destroy(): void {
+    this.mediaRecoveriesInWindow = 0;
+    this.lastMediaRecoveryAt = 0;
+    super.destroy();
   }
 }
 
+export function hlsPlaybackConfig(constructor: typeof Hls = Hls): Record<string, unknown> {
+  const defaults = constructor.DefaultConfig;
+  const playlistDefault = defaults?.playlistLoadPolicy?.default;
+  const fragDefault = defaults?.fragLoadPolicy?.default;
+  return {
+    lowLatencyMode: false,
+    backBufferLength: 15,
+    maxBufferLength: 20,
+    maxMaxBufferLength: 30,
+    maxBufferSize: 20 * 1024 * 1024,
+    maxBufferHole: 0.8,
+    nudgeMaxRetry: 10,
+    nudgeOffset: 0.2,
+    liveSyncDurationCount: 4,
+    liveMaxLatencyDurationCount: 10,
+    ...(playlistDefault
+      ? {
+          playlistLoadPolicy: {
+            default: {
+              ...playlistDefault,
+              maxTimeToFirstByteMs: 18000,
+              timeoutRetry: playlistDefault.timeoutRetry ? { ...playlistDefault.timeoutRetry, maxNumRetry: 4 } : playlistDefault.timeoutRetry,
+              errorRetry: playlistDefault.errorRetry ? { ...playlistDefault.errorRetry, maxNumRetry: 4 } : playlistDefault.errorRetry,
+            },
+          },
+        }
+      : {}),
+    ...(fragDefault
+      ? {
+          fragLoadPolicy: {
+            default: {
+              ...fragDefault,
+              maxTimeToFirstByteMs: 15000,
+            },
+          },
+        }
+      : {}),
+  };
+}
+
 export function registerHlsPlayback(constructor: typeof Hls = Hls): void {
-  setHlsConstructor(constructor as any, {
-    playlistLoadPolicy: {
-      default: { ...constructor.DefaultConfig.playlistLoadPolicy.default, maxTimeToFirstByteMs: 18000 },
-    },
-  });
+  setHlsConstructor(constructor as any, hlsPlaybackConfig(constructor));
 }
 
 export const playerEngine: EngineFactory = (source, video) => {
@@ -108,7 +189,7 @@ export const playerEngine: EngineFactory = (source, video) => {
   const type = source.type && source.type !== 'auto' ? source.type : /\.mpd$/.test(path) ? 'dash' : /\.m3u8?$/.test(path) ? 'hls' : 'progressive';
   if (type === 'dash') return null;
   if (type === 'hls') {
-    if (source.live && hasHlsJs()) return new LocalizedHlsEngine();
+    if (source.metadata?.preferHlsJs && hasHlsJs()) return new LocalizedHlsEngine();
     if (!canPlayNativeHls(video)) return hasHlsJs() ? new LocalizedHlsEngine() : null;
   }
   return new TvNativeEngine();

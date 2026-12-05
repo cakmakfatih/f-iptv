@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const bundle = await build({
-  stdin: { contents: "export { playerEngine } from './src/services/player-engine'; export { setLang } from './src/i18n'; export { vodSource } from './src/services/media'; export { setHlsConstructor } from 'zapkit-tv/player';", resolveDir: process.cwd() },
+  stdin: { contents: "export { playerEngine, hlsPlaybackConfig, registerHlsPlayback } from './src/services/player-engine'; export { setLang } from './src/i18n'; export { vodSource } from './src/services/media'; export { setHlsConstructor } from 'zapkit-tv/player';", resolveDir: process.cwd() },
   bundle: true, platform: 'node', format: 'esm', write: false,
 });
-const { playerEngine, setLang, vodSource, setHlsConstructor } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const { playerEngine, hlsPlaybackConfig, registerHlsPlayback, setLang, vodSource, setHlsConstructor } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 
 function video() {
   const element = new EventTarget();
@@ -20,14 +20,98 @@ function video() {
   });
 }
 
-test('live HLS uses hls.js when supported and retains native playback as a capability fallback', () => {
+test('live HLS prefers native playback on TVs and falls back to hls.js when unsupported or requested', () => {
   const live = { url: 'https://iptv.test/live.m3u8', type: 'hls', live: true };
+  const noNativeHls = Object.assign(video(), { canPlayType: () => '' });
   setHlsConstructor({ isSupported: () => true });
   try {
-    assert.equal(playerEngine(live, video()).name, 'hls.js');
+    assert.equal(playerEngine(live, video()).name, 'native');
     assert.equal(playerEngine({ ...live, live: false }, video()).name, 'native');
+    assert.equal(playerEngine(live, noNativeHls).name, 'hls.js');
+    assert.equal(playerEngine({ ...live, metadata: { preferHlsJs: true } }, video()).name, 'hls.js');
     setHlsConstructor({ isSupported: () => false });
     assert.equal(playerEngine(live, video()).name, 'native');
+    assert.equal(playerEngine(live, noNativeHls), null);
+  } finally { setHlsConstructor(null); }
+});
+
+test('TV hls.js config bounds memory, tolerates IPTV holes and disables low-latency mode', () => {
+  const cfg = hlsPlaybackConfig();
+  assert.equal(cfg.lowLatencyMode, false);
+  assert.equal(cfg.backBufferLength, 15);
+  assert.equal(cfg.maxBufferLength, 20);
+  assert.equal(cfg.maxMaxBufferLength, 30);
+  assert.equal(cfg.maxBufferSize, 20 * 1024 * 1024);
+  assert.equal(cfg.maxBufferHole, 0.8);
+  assert.equal(cfg.nudgeMaxRetry, 10);
+  assert.equal(cfg.liveSyncDurationCount, 4);
+  assert.equal(cfg.playlistLoadPolicy.default.maxTimeToFirstByteMs, 18000);
+  assert.equal(cfg.playlistLoadPolicy.default.timeoutRetry.maxNumRetry, 4);
+  assert.equal(cfg.playlistLoadPolicy.default.errorRetry.maxNumRetry, 4);
+  assert.equal(cfg.fragLoadPolicy.default.maxTimeToFirstByteMs, 15000);
+});
+
+test('LocalizedHlsEngine resets media recovery budget over time and swaps audio codec on repeated decode errors', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const listeners = new Map();
+  let recoverCalls = 0;
+  let swapCalls = 0;
+  class FakeHls {
+    static isSupported() { return true; }
+    static Events = {
+      MANIFEST_PARSED: 'mp', LEVEL_SWITCHED: 'ls', LEVEL_LOADED: 'll',
+      AUDIO_TRACKS_UPDATED: 'atu', AUDIO_TRACK_SWITCHED: 'ats',
+      SUBTITLE_TRACKS_UPDATED: 'stu', ERROR: 'err', FRAG_LOADED: 'fl',
+    };
+    static ErrorTypes = { MEDIA_ERROR: 'mediaError', NETWORK_ERROR: 'networkError' };
+    static DefaultConfig = { playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 10000, timeoutRetry: { maxNumRetry: 2 }, errorRetry: { maxNumRetry: 2 } } }, fragLoadPolicy: { default: { maxTimeToFirstByteMs: 10000 } } };
+    levels = [];
+    audioTracks = [];
+    subtitleTracks = [];
+    on(event, fn) { listeners.set(event, fn); }
+    attachMedia() {}
+    loadSource() {}
+    recoverMediaError() { recoverCalls++; }
+    swapAudioCodec() { swapCalls++; }
+    destroy() {}
+  }
+  registerHlsPlayback(FakeHls);
+  try {
+    const engine = playerEngine({ url: 'https://iptv.test/live.m3u8', type: 'hls', live: true, metadata: { preferHlsJs: true } }, video());
+    const fatalErrors = [];
+    const noop = () => {};
+    await engine.load(video(), { url: 'https://iptv.test/live.m3u8', type: 'hls', live: true }, undefined, {
+      qualities: noop, quality: noop, audioTracks: noop, audioTrack: noop, captionTracks: noop,
+      error: info => fatalErrors.push(info), liveEnded: noop, emsg: noop,
+    });
+    const emitMediaError = () => listeners.get('err')('err', { fatal: true, type: 'mediaError', details: 'bufferStalledError' });
+    // First two are handled by zapkit-tv's HlsJsEngine.
+    emitMediaError();
+    emitMediaError();
+    assert.equal(recoverCalls, 2);
+    assert.equal(fatalErrors.length, 0);
+    // 3rd through 5th spaced apart by cooldown are handled by LocalizedHlsEngine (with swapAudioCodec on the 2nd).
+    emitMediaError();
+    assert.equal(recoverCalls, 3);
+    assert.equal(swapCalls, 0);
+    context.mock.timers.tick(2500);
+    emitMediaError();
+    assert.equal(recoverCalls, 4);
+    assert.equal(swapCalls, 1);
+    context.mock.timers.tick(2500);
+    emitMediaError();
+    assert.equal(recoverCalls, 5);
+    assert.equal(fatalErrors.length, 0);
+    // 6th within the same 30s window exceeds budget and surfaces fatal.
+    context.mock.timers.tick(2500);
+    emitMediaError();
+    assert.equal(fatalErrors.length, 1);
+    // After 30s of healthy playback, the recovery window resets.
+    context.mock.timers.tick(31000);
+    emitMediaError();
+    assert.equal(recoverCalls, 6);
+    assert.equal(fatalErrors.length, 1);
+    engine.destroy();
   } finally { setHlsConstructor(null); }
 });
 

@@ -1,4 +1,4 @@
-import { Player, PlayerState, loadPrefs, type PlayerOptions, type PlayerErrorInfo, type CaptionTrack, type VideoSource } from 'zapkit-tv/player';
+import { Player, PlayerState, hasHlsJs, loadPrefs, type PlayerOptions, type PlayerErrorInfo, type CaptionTrack, type VideoSource } from 'zapkit-tv/player';
 import { t } from '../i18n';
 import { trackLanguage } from './player-tracks';
 import { vodSource } from './media';
@@ -46,9 +46,11 @@ const STARTUP_BUFFER_SECONDS = 5;
 const STARTUP_LIMIT_MS = 16000;
 const PLAYBACK_STALL_MS = 25000;
 const SEEK_STALL_MS = 15000;
-const LIVE_STALL_MS = 18000;
-const LIVE_HLS_STALL_MS = 30000;
-const LIVE_STARTUP_STALL_MS = 30000;
+const LIVE_GAP_NUDGE_MS = 2000;
+const LIVE_MAX_GAP_SECONDS = 4;
+const LIVE_STALL_MS = 12000;
+const LIVE_HLS_STALL_MS = 12000;
+const LIVE_STARTUP_STALL_MS = 18000;
 const RETRY_WINDOW_MS = 30000;
 const RETRY_DELAY_MS = 2000;
 const RETRY_STALL_MS = 10000;
@@ -60,6 +62,7 @@ interface PlaybackRecovery {
   source: VideoSource;
   position: number;
   lastProgressAt: number | null;
+  nudgedRangeStart: number | null;
   mode: RecoveryMode | null;
   pausedAt: number | null;
   retry: { deadline: number; nextAt: number | null; progressFrom: number | null; error?: PlayerErrorInfo } | null;
@@ -115,7 +118,7 @@ export class RememberingPlayer extends Player {
         const kind = source?.metadata?.kind;
         const position = this.currentTime.peek();
         this.recovery = source && (source.live || kind === 'series' || kind === 'vod')
-          ? { source, position, mode: null, lastProgressAt: null, pausedAt: null, retry: null }
+          ? { source, position, mode: null, lastProgressAt: null, nudgedRangeStart: null, pausedAt: null, retry: null }
           : null;
         (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
         this.captionVersion++;
@@ -252,6 +255,7 @@ export class RememberingPlayer extends Player {
         && Number.isFinite(time) && time > recovery.position + 0.05) {
       recovery.position = time;
       recovery.lastProgressAt = now;
+      recovery.nudgedRangeStart = null;
       if (retry) {
         retry.progressFrom ??= time;
         if (time >= retry.progressFrom + 5) recovery.retry = null;
@@ -260,6 +264,11 @@ export class RememberingPlayer extends Player {
     }
     if (retry && now >= retry.deadline) {
       this.finishPlaybackRecovery(recovery);
+      return;
+    }
+    // Bridge small buffered PTS holes in live playback without dropping the stream.
+    if (recovery.source.live && mode === 'play' && !this.video.paused && !this.video.seeking
+        && now - recovery.lastProgressAt >= LIVE_GAP_NUDGE_MS && this.nudgeLiveBufferGap(recovery, time, now)) {
       return;
     }
     let playbackLimit = PLAYBACK_STALL_MS;
@@ -274,6 +283,25 @@ export class RememberingPlayer extends Player {
     void this.reopenPlayback(recovery, mode);
   }
 
+  private nudgeLiveBufferGap(recovery: PlaybackRecovery, time: number, now: number): boolean {
+    const buffered = this.video.buffered;
+    if (!buffered || !buffered.length || !Number.isFinite(time)) return false;
+    for (let i = 0; i < buffered.length; i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      const gap = start - time;
+      if (gap > 0 && gap <= LIVE_MAX_GAP_SECONDS && end - start >= 0.2 && recovery.nudgedRangeStart !== start) {
+        const target = start + 0.05;
+        recovery.nudgedRangeStart = start;
+        recovery.position = target;
+        recovery.lastProgressAt = now;
+        this.video.currentTime = target;
+        return true;
+      }
+    }
+    return false;
+  }
+
   private finishPlaybackRecovery(recovery: PlaybackRecovery): void {
     const error: PlayerErrorInfo = recovery.retry?.error ?? { code: 'network', message: t('player.stalled'), fatal: true };
     this.pause();
@@ -283,8 +311,14 @@ export class RememberingPlayer extends Player {
   private reopenPlayback(recovery: PlaybackRecovery, mode: RecoveryMode): Promise<void> {
     const now = Date.now();
     const position = recovery.source.live ? 0 : recovery.position;
+    let source = recovery.source;
+    // If native playback could not start a live stream at all, fall back to hls.js.
+    if (source.live && recovery.position === 0 && this.engineName.peek() === 'native' && hasHlsJs() && !source.metadata?.preferHlsJs) {
+      source = { ...source, type: 'hls', metadata: { ...source.metadata, preferHlsJs: true } };
+      this.source.value = source;
+    }
     const retry = recovery.retry && { ...recovery.retry, nextAt: null, progressFrom: null };
-    this.recovery = { ...recovery, position, mode, lastProgressAt: now, retry, pausedAt: mode === 'seek' ? now : null };
+    this.recovery = { ...recovery, source, position, mode, lastProgressAt: now, nudgedRangeStart: null, retry, pausedAt: mode === 'seek' ? now : null };
     this.cancelStartup();
     // Reopening an existing title does not need the extra first-play buffer.
     this.startupComplete = true;
@@ -308,6 +342,18 @@ export class RememberingPlayer extends Player {
 
   private saveChoices(): void {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(this.choices)); } catch { /* Keep the in-memory preference when storage is unavailable. */ }
+  }
+
+  /** Attach a playlist around the active live session without reloading the current stream. */
+  attachPlaylist(sources: VideoSource[], index: number): void {
+    const list = sources.slice();
+    const active = this.source.peek();
+    if (active && index >= 0 && index < list.length && list[index].id === active.id) {
+      list[index] = active;
+    }
+    this.playlist.value = list;
+    this.playlistIndex.value = index;
+    this.events.emit('onPlaylistChange', { index, length: list.length });
   }
 
   async playVideoAt(index: number, startTime?: number): Promise<void> {
