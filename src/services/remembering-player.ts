@@ -42,10 +42,11 @@ function preferred<T extends { lang: string; label: string }>(tracks: T[], saved
   });
 }
 
-const STARTUP_BUFFER_SECONDS = 5;
-const STARTUP_LIMIT_MS = 16000;
-const PLAYBACK_STALL_MS = 25000;
-const SEEK_STALL_MS = 15000;
+const STARTUP_BUFFER_SECONDS = 2;
+const STARTUP_KEYFRAME_TOLERANCE_SECONDS = 1.5;
+const STARTUP_LIMIT_MS = 8000;
+const PLAYBACK_STALL_MS = 15000;
+const SEEK_STALL_MS = 10000;
 const LIVE_GAP_NUDGE_MS = 2000;
 const LIVE_MAX_GAP_SECONDS = 4;
 const LIVE_STALL_MS = 12000;
@@ -54,7 +55,7 @@ const LIVE_STARTUP_STALL_MS = 18000;
 const RETRY_WINDOW_MS = 30000;
 const RETRY_DELAY_MS = 2000;
 const RETRY_STALL_MS = 10000;
-const IDLE_REOPEN_MS = 45000;
+const IDLE_REOPEN_MS = 180000;
 
 type RecoveryMode = 'play' | 'seek';
 
@@ -83,8 +84,12 @@ function waitForStartupBuffer(video: HTMLVideoElement, startTime: number, signal
       const target = remaining > 0 ? Math.min(STARTUP_BUFFER_SECONDS, remaining) : STARTUP_BUFFER_SECONDS;
       const buffered = video.buffered;
       for (let i = 0; i < buffered.length; i++) {
-        const ahead = buffered.end(i) - position;
-        if (buffered.start(i) <= position + 0.1 && ahead > 0 && ahead >= target - 0.1) return finish();
+        const start = buffered.start(i);
+        const end = buffered.end(i);
+        // Allow small keyframe offsets at resume points without treating distant ranges as contiguous.
+        const anchor = start > position ? start : position;
+        const ahead = end - anchor;
+        if (start <= position + STARTUP_KEYFRAME_TOLERANCE_SECONDS && ahead > 0 && ahead >= target - 0.1) return finish();
       }
     };
     const timer = setInterval(check, 125);

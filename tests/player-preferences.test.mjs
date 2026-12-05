@@ -74,7 +74,7 @@ test('a stalled resumed episode retries within a bounded window at the last play
     context.mock.timers.tick(4000);
     f.player.checkPlaybackRecovery();
     assert.equal(f.starts.length, 1, 'brief buffering does not reopen the stream');
-    context.mock.timers.tick(26000);
+    context.mock.timers.tick(11000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
     assert.deepEqual(f.starts.map(({ url: u, position }) => ({ url: u, position })), [{ url, position: 20 }, { url, position: 44 }]);
@@ -106,7 +106,11 @@ test('resuming after an extended pause opens a fresh session before playing stal
     f.player.duration.value = 100;
     f.video.currentTime = 42;
     f.player.pause();
-    context.mock.timers.tick(120000);
+    context.mock.timers.tick(60000);
+    await f.player.play();
+    assert.equal(f.starts.length, 1, 'a short pause resumes without reopening the stream');
+    f.player.pause();
+    context.mock.timers.tick(185000);
     await f.player.play();
     assert.deepEqual(f.starts.map(({ url: u, position }) => ({ url: u, position })), [{ url, position: 20 }, { url, position: 42 }]);
     assert.equal(titleChanges, 1);
@@ -125,7 +129,7 @@ test('a seek while paused renews the playlist at the target and shows Retry when
     f.video.seeking = true;
     f.player.seekTo(60);
     f.video.dispatchEvent(new Event('pause'));
-    context.mock.timers.tick(16000);
+    context.mock.timers.tick(10000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
     assert.equal(f.starts.at(-1).url, url);
@@ -262,16 +266,16 @@ function ranges(...pairs) {
   return { length: pairs.length, start: i => pairs[i][0], end: i => pairs[i][1] };
 }
 
-test('HLS episodes wait for a contiguous buffer at their resume point before autoplay', async () => {
+test('HLS episodes wait for a 2s buffer at their resume point and tolerate small keyframe offsets', async () => {
   const f = fixture('hls.js');
   try {
     await f.player.load({ url: 'https://media.test/episode.m3u8', type: 'hls', metadata: { kind: 'series' } }, 30);
-    f.video.buffered = ranges([0, 8], [30, 32], [34, 39]);
+    f.video.buffered = ranges([0, 8], [30, 31], [34, 39]);
     await new Promise(resolve => setTimeout(resolve, 160));
     assert.equal(f.playCalls, 0, 'other ranges cannot cover a gap at the resume point');
-    f.video.buffered = ranges([0, 8], [30, 35.25]);
+    f.video.buffered = ranges([0, 8], [30.4, 32.5]);
     await f.player.play();
-    assert.equal(f.playCalls, 1);
+    assert.equal(f.playCalls, 1, 'small keyframe offsets at the resume point still start immediately once 2s are buffered');
     await f.player.play();
     assert.equal(f.playCalls, 2, 'later play requests do not wait for the startup buffer');
   } finally { f.player.destroy(); }

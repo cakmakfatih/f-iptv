@@ -41,9 +41,15 @@ function notify() {
   window.dispatchEvent(new CustomEvent(EVENTS.historyUpdated));
 }
 
+function sessionSig(): string {
+  return `${api.getAccountKey()}|${api.serverUrl}|${api.username}`;
+}
+
 function write(items: WatchProgressItem[]) {
   try {
-    localStorage.setItem(storageKey(), JSON.stringify(items));
+    const raw = JSON.stringify(items);
+    localStorage.setItem(storageKey(), raw);
+    cache = { raw, sig: sessionSig(), items: items.slice() };
     notify();
   } catch {
     // ignore

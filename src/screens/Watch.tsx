@@ -39,7 +39,7 @@ const ASPECTS: Array<{ fit: string; label: Key }> = [
   { fit: 'fill', label: 'watch.aspect.stretch' },
 ];
 
-const SAVE_EVERY = 10000;
+const SAVE_EVERY = 30000;
 
 /** Progress record for a VOD or episode source; live sources are not saved. */
 function progressFor(src: VideoSource, pos: number, d: number) {
@@ -130,12 +130,13 @@ export function Watch({ router, state }: RouteProps) {
         const m = ws.movie;
         const streamId = String(m.stream_id);
         const saved = history.getProgress(history.makeContentId('vod', streamId));
+        const nativeContainer = m.nativeContainer || (m.container_extension === 'mkv' && m.info?.video?.codec_name ? 'mkv' : undefined);
         const src = await vodSource(m.stream_url, {
           id: 'vod_' + streamId,
           title: m.name || m.title || t('common.movie'),
           subtitle: '',
           poster: api.normalizeImageUrl(m.stream_icon) || undefined,
-          metadata: { kind: 'vod', streamId },
+          metadata: { kind: 'vod', streamId, ...(nativeContainer ? { nativeContainer } : {}) },
         });
         if (isCancelled()) return;
         await player.load(src, ws.startTime ?? (saved ? saved.currentTime : 0));

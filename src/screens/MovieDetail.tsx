@@ -22,7 +22,12 @@ export function MovieDetail({ router, entry, params, state }: RouteProps) {
   const plot = (meta.plot || meta.description || '').trim() || t('movieDetail.noPlot');
   const saved = history.getProgress(history.makeContentId('vod', id));
   const ext = data.container_extension || supplied.container_extension || 'mp4';
-  const movie = { ...data, ...supplied, stream_id: id, name, stream_icon: cover, stream_url: supplied.stream_url || `${api.serverUrl}/movie/${api.username}/${api.password}/${id}.${ext}` };
+  const nativeContainer = ext === 'mkv' && meta?.video?.codec_name ? 'mkv' : undefined;
+  const movie = {
+    ...data, ...supplied, stream_id: id, name, stream_icon: cover, container_extension: ext,
+    ...(nativeContainer ? { nativeContainer } : {}),
+    stream_url: supplied.stream_url || `${api.serverUrl}/movie/${api.username}/${api.password}/${id}.${ext}`,
+  };
   useStartFocus(router, entry, 'movie-detail-play', 'ready');
   return (
     <div className="screen-detail">

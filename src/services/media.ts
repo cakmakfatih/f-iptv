@@ -23,6 +23,12 @@ async function probeIsHls(url: string, signal?: AbortSignal) {
   if (signal?.aborted) ctrl.abort();
   const timer = setTimeout(() => ctrl.abort(), 2000);
   try {
+    if (/\.m3u8(\?|$)/i.test(url)) {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) return null;
+      const text = await readTrackResponse(res);
+      return { hls: true, tracks: hlsRenditions(text, res.url || url) };
+    }
     let res = await fetch(url, { method: 'HEAD', signal: ctrl.signal });
     if (!res.ok) return null;
     const type = (res.headers.get('content-type') || '').toLowerCase();

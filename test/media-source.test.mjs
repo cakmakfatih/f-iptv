@@ -60,3 +60,18 @@ test('HLS sources still probe the manifest and retain the alternate format', asy
     assert.equal(source.metadata.tracksProbed, true);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('explicit .m3u8 VOD URLs skip the extra HEAD probe', async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, options) => {
+    calls.push(options?.method || 'GET');
+    return new Response('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Turkish",LANGUAGE="tr"');
+  };
+  try {
+    const source = await vodSource('https://example.invalid/movie.m3u8', { metadata: { kind: 'vod' } });
+    assert.deepEqual(calls, ['GET']);
+    assert.equal(source.type, 'hls');
+    assert.equal(source.metadata.hlsTracks.audio[0].lang, 'tr');
+  } finally { globalThis.fetch = originalFetch; }
+});
