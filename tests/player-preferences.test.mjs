@@ -74,18 +74,18 @@ test('a stalled resumed episode retries within a bounded window at the last play
     context.mock.timers.tick(4000);
     f.player.checkPlaybackRecovery();
     assert.equal(f.starts.length, 1, 'brief buffering does not reopen the stream');
-    context.mock.timers.tick(11000);
+    context.mock.timers.tick(6000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
     assert.deepEqual(f.starts.map(({ url: u, position }) => ({ url: u, position })), [{ url, position: 20 }, { url, position: 44 }]);
 
-    context.mock.timers.tick(10000);
+    context.mock.timers.tick(8000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.equal(f.starts.length, 3, 'another failure gets another attempt');
+    assert.equal(f.starts.length, 3, 'a second stall escalates to a fresh load attempt');
     assert.equal(f.player.error.peek(), null);
 
-    context.mock.timers.tick(21000);
+    context.mock.timers.tick(18000);
     f.player.checkPlaybackRecovery();
     assert.equal(f.starts.length, 3, 'an unsuccessful recovery stops after the retry window');
     assert.equal(f.player.error.peek()?.fatal, true, 'the retry panel can now open');
@@ -178,7 +178,7 @@ test('an expired segment and a refused session both retry before showing the pan
   } finally { f.player.destroy(); }
 });
 
-test('a live stall bridges buffered holes gently, retries at the live edge after 12s, and cancels on pause', async (context) => {
+test('a live stall bridges one buffered hole without delaying the 10s reopen and cancels on pause', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const f = fixture('hls.js');
   const url = 'https://media.test/live.m3u8';
@@ -190,23 +190,23 @@ test('a live stall bridges buffered holes gently, retries at the live edge after
     f.player.checkPlaybackRecovery();
     f.video.dispatchEvent(new Event('waiting'));
 
-    // Buffered hole ahead: nudges across the gap after 2s without reopening the stream.
+    // Buffered hole ahead: nudges once after 2s without reopening or resetting the stall deadline.
     f.video.buffered = ranges([495, 500], [500.6, 508]);
     context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
     assert.ok(Math.abs(f.video.currentTime - 500.65) < 1e-6);
     assert.equal(f.starts.length, 1, 'bridging a buffered hole keeps the active stream');
 
-    // No further buffered ranges ahead: waits 12s before reopening at the live edge.
-    f.video.buffered = ranges([495, 500.65]);
-    context.mock.timers.tick(9000);
+    // Even if more live ranges arrive while the decoder stays stuck, it does not loop nudges forever.
+    f.video.buffered = ranges([501.5, 508]);
+    context.mock.timers.tick(6000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 1, 'a brief network pause keeps the current session');
+    assert.equal(f.starts.length, 1, 'does not reopen before the 10s limit');
 
-    context.mock.timers.tick(3000);
+    context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.equal(f.starts.length, 2);
+    assert.equal(f.starts.length, 2, 'reopens at 10s even after a failed gap nudge');
     assert.equal(f.starts[1].position, 0, 'a new live session starts from the live edge');
 
     f.fail({ code: 'decode', message: 'Lost stream', fatal: true });
@@ -215,6 +215,97 @@ test('a live stall bridges buffered holes gently, retries at the live edge after
     context.mock.timers.tick(35000);
     f.player.checkPlaybackRecovery();
     assert.equal(f.starts.length, 2);
+  } finally { f.player.destroy(); }
+});
+
+test('premature ended on a series episode or live stream automatically reopens at the saved position', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture('native');
+  const url = 'https://media.test/series/member/fixture/10.m3u8';
+  try {
+    await f.player.load({ url, type: 'hls', metadata: { kind: 'series' } }, 0);
+    f.video.duration = 2700;
+    f.player.duration.value = 2700;
+    f.video.paused = false;
+    f.video.currentTime = 120;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+
+    // Native TV fires ended at 2:00 of a 45:00 episode (e.g. after a 404 segment).
+    f.video.ended = true;
+    f.video.dispatchEvent(new Event('ended'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2, 'premature ended triggers automatic recovery');
+    assert.equal(f.starts[1].position, 120, 'resumes at the exact interrupted position');
+
+    // Genuine completion near the end does not reopen.
+    f.video.ended = false;
+    f.video.currentTime = 2695;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+    f.video.ended = true;
+    f.video.dispatchEvent(new Event('ended'));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2, 'real end of episode stays ended');
+  } finally { f.player.destroy(); }
+});
+
+test('a stalled native series episode escalates to a fresh load and falls back to hls.js on second attempt', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  setHlsConstructor({ isSupported: () => true });
+  const f = fixture('native');
+  const url = 'https://media.test/series/member/fixture/10.m3u8';
+  try {
+    await f.player.load({ url, type: 'hls', metadata: { kind: 'series' } }, 0);
+    f.video.paused = false;
+    f.video.currentTime = 120;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+    f.video.dispatchEvent(new Event('waiting'));
+
+    // First attempt at 10s keeps native in-place reload.
+    context.mock.timers.tick(10000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.starts[1].preferHlsJs, false);
+
+    // Second attempt 8s later escalates to a fresh load and switches to hls.js.
+    context.mock.timers.tick(8000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 3);
+    assert.equal(f.starts[2].position, 120);
+    assert.equal(f.starts[2].preferHlsJs, true);
+  } finally {
+    f.player.destroy();
+    setHlsConstructor(null);
+  }
+});
+
+test('frozen video frames trigger recovery even if currentTime keeps advancing', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture('hls.js');
+  let frames = 100;
+  f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames, droppedVideoFrames: 0 });
+  const url = 'https://media.test/series/member/fixture/10.m3u8';
+  try {
+    await f.player.load({ url, type: 'hls', metadata: { kind: 'series' } }, 0);
+    f.video.paused = false;
+    f.video.currentTime = 120;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+
+    // Clock keeps advancing while video frames stay stuck at 100.
+    for (let sec = 1; sec <= 10; sec++) {
+      context.mock.timers.tick(1000);
+      f.video.currentTime = 120 + sec;
+      f.player.checkPlaybackRecovery();
+    }
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2, 'frozen frames reopen playback even when currentTime ticks');
   } finally { f.player.destroy(); }
 });
 

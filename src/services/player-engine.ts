@@ -90,11 +90,10 @@ class TvNativeEngine extends NativeEngine {
 
 const MEDIA_RECOVERY_RESET_MS = 30000;
 const MEDIA_RECOVERY_COOLDOWN_MS = 2000;
-const MAX_MEDIA_RECOVERIES = 3;
+const MAX_MEDIA_RECOVERIES = 2;
 
 interface RecoverableHls {
   recoverMediaError(): void;
-  swapAudioCodec?(): void;
 }
 
 class LocalizedHlsEngine extends HlsJsEngine {
@@ -126,9 +125,6 @@ class LocalizedHlsEngine extends HlsJsEngine {
     if (this.lastMediaRecoveryAt && now - this.lastMediaRecoveryAt < MEDIA_RECOVERY_COOLDOWN_MS) return false;
     this.mediaRecoveriesInWindow++;
     this.lastMediaRecoveryAt = now;
-    if (this.mediaRecoveriesInWindow === 2 && typeof hls.swapAudioCodec === 'function') {
-      hls.swapAudioCodec();
-    }
     hls.recoverMediaError();
     return true;
   }
@@ -146,10 +142,10 @@ export function hlsPlaybackConfig(constructor: typeof Hls = Hls): Record<string,
   const fragDefault = defaults?.fragLoadPolicy?.default;
   return {
     lowLatencyMode: false,
-    backBufferLength: 15,
-    maxBufferLength: 20,
-    maxMaxBufferLength: 30,
-    maxBufferSize: 20 * 1024 * 1024,
+    backBufferLength: 30,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
+    maxBufferSize: 30 * 1024 * 1024,
     maxBufferHole: 0.8,
     nudgeMaxRetry: 10,
     nudgeOffset: 0.2,
@@ -173,6 +169,7 @@ export function hlsPlaybackConfig(constructor: typeof Hls = Hls): Record<string,
             default: {
               ...fragDefault,
               maxTimeToFirstByteMs: 15000,
+              errorRetry: fragDefault.errorRetry ? { ...fragDefault.errorRetry, maxNumRetry: 3 } : fragDefault.errorRetry,
             },
           },
         }

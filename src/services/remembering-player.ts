@@ -45,16 +45,17 @@ function preferred<T extends { lang: string; label: string }>(tracks: T[], saved
 const STARTUP_BUFFER_SECONDS = 2;
 const STARTUP_KEYFRAME_TOLERANCE_SECONDS = 1.5;
 const STARTUP_LIMIT_MS = 8000;
-const PLAYBACK_STALL_MS = 15000;
+const PLAYBACK_STALL_MS = 10000;
 const SEEK_STALL_MS = 10000;
 const LIVE_GAP_NUDGE_MS = 2000;
 const LIVE_MAX_GAP_SECONDS = 4;
-const LIVE_STALL_MS = 12000;
-const LIVE_HLS_STALL_MS = 12000;
+const LIVE_STALL_MS = 10000;
+const LIVE_HLS_STALL_MS = 10000;
 const LIVE_STARTUP_STALL_MS = 18000;
-const RETRY_WINDOW_MS = 30000;
+const RETRY_WINDOW_MS = 25000;
 const RETRY_DELAY_MS = 2000;
-const RETRY_STALL_MS = 10000;
+const RETRY_STALL_MS = 8000;
+const PREMATURE_END_MARGIN_SECONDS = 15;
 const IDLE_REOPEN_MS = 180000;
 
 type RecoveryMode = 'play' | 'seek';
@@ -63,10 +64,12 @@ interface PlaybackRecovery {
   source: VideoSource;
   position: number;
   lastProgressAt: number | null;
-  nudgedRangeStart: number | null;
+  frames: number;
+  lastFrameProgressAt: number | null;
+  nudgedForStall: boolean;
   mode: RecoveryMode | null;
   pausedAt: number | null;
-  retry: { deadline: number; nextAt: number | null; progressFrom: number | null; error?: PlayerErrorInfo } | null;
+  retry: { deadline: number; nextAt: number | null; progressFrom: number | null; attempts: number; error?: PlayerErrorInfo } | null;
 }
 
 function waitForStartupBuffer(video: HTMLVideoElement, startTime: number, signal: AbortSignal): Promise<void> {
@@ -111,6 +114,7 @@ export class RememberingPlayer extends Player {
   private startup: { abort: AbortController; pending: Promise<void> } | null = null;
   private startupComplete = false;
   private recovery: PlaybackRecovery | null = null;
+  private hardReopening = false;
 
   constructor(options: PlayerOptions = {}) {
     super(options);
@@ -118,13 +122,15 @@ export class RememberingPlayer extends Player {
     (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
     this.preferenceCleanups = [
       this.on('onVideoDataChange', source => {
-        this.cancelStartup();
-        this.startupComplete = false;
-        const kind = source?.metadata?.kind;
-        const position = this.currentTime.peek();
-        this.recovery = source && (source.live || kind === 'series' || kind === 'vod')
-          ? { source, position, mode: null, lastProgressAt: null, nudgedRangeStart: null, pausedAt: null, retry: null }
-          : null;
+        if (!this.hardReopening) {
+          this.cancelStartup();
+          this.startupComplete = false;
+          const kind = source?.metadata?.kind;
+          const position = this.currentTime.peek();
+          this.recovery = source && (source.live || kind === 'series' || kind === 'vod')
+            ? { source, position, mode: null, lastProgressAt: null, frames: 0, lastFrameProgressAt: null, nudgedForStall: false, pausedAt: null, retry: null }
+            : null;
+        }
         (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
         this.captionVersion++;
         this.captionTarget = undefined;
@@ -138,7 +144,7 @@ export class RememberingPlayer extends Player {
         if (!recovery || this.source.peek() !== recovery.source || (!recovery.mode && recovery.pausedAt !== null)) return;
         recovery.mode ??= 'play';
         const now = Date.now();
-        recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null };
+        recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null, attempts: 0 };
         recovery.retry.error = error;
         if (now >= recovery.retry.deadline) {
           this.finishPlaybackRecovery(recovery);
@@ -152,7 +158,25 @@ export class RememberingPlayer extends Player {
         });
       }),
       this.on('onStateChange', state => {
-        if (state === PlayerState.ENDED || (state === PlayerState.PAUSED && typeof document !== 'undefined' && document.hidden)) {
+        if (state === PlayerState.ENDED) {
+          const recovery = this.recovery;
+          if (recovery && this.source.peek() === recovery.source && recovery.mode === 'play' && this.isPrematureEnd(recovery)) {
+            const now = Date.now();
+            recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null, attempts: 0 };
+            if (now >= recovery.retry.deadline) {
+              this.finishPlaybackRecovery(recovery);
+            } else {
+              // Defer one microtask so Player.open() clears any up-next countdown started by onEnded().
+              void Promise.resolve().then(() => {
+                if (this.recovery === recovery) void this.reopenPlayback(recovery, 'play', true);
+              });
+            }
+            return;
+          }
+          this.markPlaybackPaused();
+          return;
+        }
+        if (state === PlayerState.PAUSED && typeof document !== 'undefined' && document.hidden) {
           this.markPlaybackPaused();
         }
       }),
@@ -236,9 +260,28 @@ export class RememberingPlayer extends Player {
     recovery.retry = null;
   }
 
+  private isPrematureEnd(recovery: PlaybackRecovery): boolean {
+    if (recovery.source.live) return true;
+    const duration = this.duration.peek() || this.video.duration;
+    const time = Math.max(recovery.position, Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0);
+    return Number.isFinite(duration) && duration > 30 && time < duration - PREMATURE_END_MARGIN_SECONDS;
+  }
+
+  private totalVideoFrames(): number | null {
+    const q = (this.video as HTMLVideoElement & { getVideoPlaybackQuality?: () => VideoPlaybackQuality }).getVideoPlaybackQuality;
+    if (typeof q !== 'function') return null;
+    try {
+      const frames = q.call(this.video)?.totalVideoFrames;
+      return typeof frames === 'number' && Number.isFinite(frames) ? frames : null;
+    } catch {
+      return null;
+    }
+  }
+
   checkPlaybackRecovery(): void {
     const recovery = this.recovery;
-    if (!recovery?.mode || this.source.peek() !== recovery.source || this.video.ended) return;
+    if (!recovery?.mode || this.source.peek() !== recovery.source) return;
+    if (this.video.ended && !recovery.retry && !this.isPrematureEnd(recovery)) return;
     const { mode } = recovery;
     const now = Date.now();
     const retry = recovery.retry;
@@ -250,17 +293,35 @@ export class RememberingPlayer extends Player {
     if (recovery.lastProgressAt === null) return;
     const state = this.state.peek();
     const time = this.video.currentTime;
+    // Some TV engines silently pause <video> after a reload/seek even while play was requested.
+    if (mode === 'play' && state === PlayerState.BUFFERING && this.video.paused && !this.video.seeking && !this.video.ended && this.video.readyState >= 2) {
+      void this.video.play().catch(() => {});
+    }
     if (mode === 'seek' && !this.video.seeking && this.video.readyState >= 2 && Math.abs(time - recovery.position) < 1) {
       recovery.mode = null;
       recovery.lastProgressAt = null;
       recovery.retry = null;
       return;
     }
+    let playbackLimit = PLAYBACK_STALL_MS;
+    if (recovery.source.live) {
+      playbackLimit = recovery.position > 0
+        ? this.engineName.peek() === 'hls.js' ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
+        : LIVE_STARTUP_STALL_MS;
+    }
+    const stallLimit = retry ? RETRY_STALL_MS : mode === 'seek' ? SEEK_STALL_MS : playbackLimit;
+    const frames = this.totalVideoFrames();
+    if (frames !== null && frames > recovery.frames) {
+      recovery.frames = frames;
+      recovery.lastFrameProgressAt = now;
+    }
+    const framesFrozen = frames !== null && recovery.frames > 0 && recovery.lastFrameProgressAt !== null
+      && now - recovery.lastFrameProgressAt >= stallLimit;
     if (mode === 'play' && (state === PlayerState.PLAYING || state === PlayerState.BUFFERING) && !this.video.paused && !this.video.seeking
-        && Number.isFinite(time) && time > recovery.position + 0.05) {
+        && !framesFrozen && Number.isFinite(time) && time > recovery.position + 0.05) {
       recovery.position = time;
       recovery.lastProgressAt = now;
-      recovery.nudgedRangeStart = null;
+      recovery.nudgedForStall = false;
       if (retry) {
         retry.progressFrom ??= time;
         if (time >= retry.progressFrom + 5) recovery.retry = null;
@@ -271,35 +332,28 @@ export class RememberingPlayer extends Player {
       this.finishPlaybackRecovery(recovery);
       return;
     }
-    // Bridge small buffered PTS holes in live playback without dropping the stream.
+    // Bridge a single buffered PTS hole in live playback without resetting the stall deadline.
     if (recovery.source.live && mode === 'play' && !this.video.paused && !this.video.seeking
-        && now - recovery.lastProgressAt >= LIVE_GAP_NUDGE_MS && this.nudgeLiveBufferGap(recovery, time, now)) {
+        && !recovery.nudgedForStall && now - recovery.lastProgressAt >= LIVE_GAP_NUDGE_MS
+        && this.nudgeLiveBufferGap(recovery, time)) {
       return;
     }
-    let playbackLimit = PLAYBACK_STALL_MS;
-    if (recovery.source.live) {
-      playbackLimit = recovery.position > 0
-        ? this.engineName.peek() === 'hls.js' ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
-        : LIVE_STARTUP_STALL_MS;
-    }
-    const stallLimit = retry ? RETRY_STALL_MS : mode === 'seek' ? SEEK_STALL_MS : playbackLimit;
-    if (now - recovery.lastProgressAt < stallLimit) return;
-    recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null };
+    if (!framesFrozen && now - recovery.lastProgressAt < stallLimit) return;
+    recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null, attempts: 0 };
     void this.reopenPlayback(recovery, mode);
   }
 
-  private nudgeLiveBufferGap(recovery: PlaybackRecovery, time: number, now: number): boolean {
+  private nudgeLiveBufferGap(recovery: PlaybackRecovery, time: number): boolean {
     const buffered = this.video.buffered;
     if (!buffered || !buffered.length || !Number.isFinite(time)) return false;
     for (let i = 0; i < buffered.length; i++) {
       const start = buffered.start(i);
       const end = buffered.end(i);
       const gap = start - time;
-      if (gap > 0 && gap <= LIVE_MAX_GAP_SECONDS && end - start >= 0.2 && recovery.nudgedRangeStart !== start) {
+      if (gap > 0 && gap <= LIVE_MAX_GAP_SECONDS && end - start >= 0.2) {
         const target = start + 0.05;
-        recovery.nudgedRangeStart = start;
+        recovery.nudgedForStall = true;
         recovery.position = target;
-        recovery.lastProgressAt = now;
         this.video.currentTime = target;
         return true;
       }
@@ -313,17 +367,23 @@ export class RememberingPlayer extends Player {
     this.error.value = error;
   }
 
-  private reopenPlayback(recovery: PlaybackRecovery, mode: RecoveryMode): Promise<void> {
+  private reopenPlayback(recovery: PlaybackRecovery, mode: RecoveryMode, forceHard = false): Promise<void> {
     const now = Date.now();
     const position = recovery.source.live ? 0 : recovery.position;
+    const attempts = (recovery.retry?.attempts ?? 0) + 1;
     let source = recovery.source;
-    // If native playback could not start a live stream at all, fall back to hls.js.
-    if (source.live && recovery.position === 0 && this.engineName.peek() === 'native' && hasHlsJs() && !source.metadata?.preferHlsJs) {
+    const isHls = source.type === 'hls' || /\.m3u8?(\?|$)/i.test(source.url);
+    // Fall back to hls.js if native playback fails to start live or fails to recover after an initial reload.
+    if (isHls && this.engineName.peek() === 'native' && hasHlsJs() && !source.metadata?.preferHlsJs
+        && ((source.live && recovery.position === 0) || attempts >= 2)) {
       source = { ...source, type: 'hls', metadata: { ...source.metadata, preferHlsJs: true } };
       this.source.value = source;
     }
-    const retry = recovery.retry && { ...recovery.retry, nextAt: null, progressFrom: null };
-    this.recovery = { ...recovery, source, position, mode, lastProgressAt: now, nudgedRangeStart: null, retry, pausedAt: mode === 'seek' ? now : null };
+    const retry = recovery.retry && { ...recovery.retry, nextAt: null, progressFrom: null, attempts };
+    this.recovery = {
+      ...recovery, source, position, mode, lastProgressAt: now, frames: 0, lastFrameProgressAt: null,
+      nudgedForStall: false, retry, pausedAt: mode === 'seek' ? now : null,
+    };
     this.cancelStartup();
     // Reopening an existing title does not need the extra first-play buffer.
     this.startupComplete = true;
@@ -332,6 +392,13 @@ export class RememberingPlayer extends Player {
     this.captionTarget = undefined;
     if (this.restoreTimer !== null) clearTimeout(this.restoreTimer);
     this.restoreTimer = null;
+    if (forceHard || attempts >= 2) {
+      // Escalate past in-place reloadSource to a full fresh load (matching exit & reopen).
+      this.hardReopening = true;
+      const run = mode === 'play' ? this.load(source, position) : this.cue(source, position);
+      this.hardReopening = false;
+      return run;
+    }
     return this.reloadSource(position, mode === 'play');
   }
 

@@ -35,13 +35,13 @@ test('live HLS prefers native playback on TVs and falls back to hls.js when unsu
   } finally { setHlsConstructor(null); }
 });
 
-test('TV hls.js config bounds memory, tolerates IPTV holes and disables low-latency mode', () => {
+test('TV hls.js config bounds memory, tolerates IPTV holes and fails dead fragments quickly', () => {
   const cfg = hlsPlaybackConfig();
   assert.equal(cfg.lowLatencyMode, false);
-  assert.equal(cfg.backBufferLength, 15);
-  assert.equal(cfg.maxBufferLength, 20);
-  assert.equal(cfg.maxMaxBufferLength, 30);
-  assert.equal(cfg.maxBufferSize, 20 * 1024 * 1024);
+  assert.equal(cfg.backBufferLength, 30);
+  assert.equal(cfg.maxBufferLength, 30);
+  assert.equal(cfg.maxMaxBufferLength, 60);
+  assert.equal(cfg.maxBufferSize, 30 * 1024 * 1024);
   assert.equal(cfg.maxBufferHole, 0.8);
   assert.equal(cfg.nudgeMaxRetry, 10);
   assert.equal(cfg.liveSyncDurationCount, 4);
@@ -49,9 +49,10 @@ test('TV hls.js config bounds memory, tolerates IPTV holes and disables low-late
   assert.equal(cfg.playlistLoadPolicy.default.timeoutRetry.maxNumRetry, 4);
   assert.equal(cfg.playlistLoadPolicy.default.errorRetry.maxNumRetry, 4);
   assert.equal(cfg.fragLoadPolicy.default.maxTimeToFirstByteMs, 15000);
+  assert.equal(cfg.fragLoadPolicy.default.errorRetry.maxNumRetry, 3);
 });
 
-test('LocalizedHlsEngine resets media recovery budget over time and swaps audio codec on repeated decode errors', async (context) => {
+test('LocalizedHlsEngine resets media recovery budget over time without mutating audio codecs', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 10000 });
   const listeners = new Map();
   let recoverCalls = 0;
@@ -64,7 +65,10 @@ test('LocalizedHlsEngine resets media recovery budget over time and swaps audio 
       SUBTITLE_TRACKS_UPDATED: 'stu', ERROR: 'err', FRAG_LOADED: 'fl',
     };
     static ErrorTypes = { MEDIA_ERROR: 'mediaError', NETWORK_ERROR: 'networkError' };
-    static DefaultConfig = { playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 10000, timeoutRetry: { maxNumRetry: 2 }, errorRetry: { maxNumRetry: 2 } } }, fragLoadPolicy: { default: { maxTimeToFirstByteMs: 10000 } } };
+    static DefaultConfig = {
+      playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 10000, timeoutRetry: { maxNumRetry: 2 }, errorRetry: { maxNumRetry: 2 } } },
+      fragLoadPolicy: { default: { maxTimeToFirstByteMs: 10000, errorRetry: { maxNumRetry: 6 } } },
+    };
     levels = [];
     audioTracks = [];
     subtitleTracks = [];
@@ -90,26 +94,22 @@ test('LocalizedHlsEngine resets media recovery budget over time and swaps audio 
     emitMediaError();
     assert.equal(recoverCalls, 2);
     assert.equal(fatalErrors.length, 0);
-    // 3rd through 5th spaced apart by cooldown are handled by LocalizedHlsEngine (with swapAudioCodec on the 2nd).
+    // Next two spaced apart by cooldown are handled by LocalizedHlsEngine without calling swapAudioCodec.
     emitMediaError();
     assert.equal(recoverCalls, 3);
-    assert.equal(swapCalls, 0);
     context.mock.timers.tick(2500);
     emitMediaError();
     assert.equal(recoverCalls, 4);
-    assert.equal(swapCalls, 1);
-    context.mock.timers.tick(2500);
-    emitMediaError();
-    assert.equal(recoverCalls, 5);
+    assert.equal(swapCalls, 0);
     assert.equal(fatalErrors.length, 0);
-    // 6th within the same 30s window exceeds budget and surfaces fatal.
+    // 5th within the same 30s window exceeds budget and surfaces fatal.
     context.mock.timers.tick(2500);
     emitMediaError();
     assert.equal(fatalErrors.length, 1);
     // After 30s of healthy playback, the recovery window resets.
     context.mock.timers.tick(31000);
     emitMediaError();
-    assert.equal(recoverCalls, 6);
+    assert.equal(recoverCalls, 5);
     assert.equal(fatalErrors.length, 1);
     engine.destroy();
   } finally { setHlsConstructor(null); }
