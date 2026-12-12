@@ -1,6 +1,7 @@
 import { useRouteHistory } from '../components/route-history';
 import { h, VirtualList, focus, useEffect, useMemo, useRef, useState, type RouteProps } from 'zapkit-tv';
 import { api, EVENTS, type Category } from '../services/api';
+import { isLegacyTv } from '../services/device';
 import { history, type WatchProgressItem } from '../services/history';
 import { formatClock, formatRating, normalizeSearch, yearOf } from '../services/format';
 import { t } from '../i18n';
@@ -24,6 +25,7 @@ import {
 
 const CONTINUE = 'continue';
 const ALL = 'all';
+const CATEGORY_DEBOUNCE = isLegacyTv ? 320 : 220;
 
 interface MovieCard {
   key: string;
@@ -74,10 +76,9 @@ export function Movies({ router, entry }: RouteProps) {
   const loadCats = () =>
     api.getVodCategories().then((list: Category[]) => setServerCats(list.map((c) => ({ id: String(c.category_id), name: c.category_name }))));
 
-  const loadMovies = (id: string, keep = false) => {
+  const loadMovies = (id: string) => {
     if (id === CONTINUE) return;
     const seq = ++loadSeq.current;
-    if (!keep) setMovies(null);
     api.getVodStreams(id).then((list) => {
       if (seq === loadSeq.current) setMovies(list);
     });
@@ -95,7 +96,7 @@ export function Movies({ router, entry }: RouteProps) {
     const kinds: string[] = (e as CustomEvent).detail?.kinds || [];
     if (!kinds.includes('vod')) return;
     loadCats();
-    loadMovies(catId, true);
+    loadMovies(catId);
   });
 
   const selectCategory = (c: CategoryItem) => {
@@ -106,7 +107,7 @@ export function Movies({ router, entry }: RouteProps) {
       setQuery('');
       setCatId(c.id);
       loadMovies(c.id);
-    }, 220);
+    }, CATEGORY_DEBOUNCE);
   };
 
   const cats: CategoryItem[] = useMemo(() => {

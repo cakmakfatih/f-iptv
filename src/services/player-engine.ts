@@ -1,6 +1,7 @@
 import Hls from 'hls.js';
 import { NativeEngine, HlsJsEngine, setHlsConstructor, canPlayNativeHls, hasHlsJs, type EngineFactory, type EngineCallbacks, type VideoSource, type CaptionTrack, type AudioTrack } from 'zapkit-tv/player';
 import { t, type Key } from '../i18n';
+import { isLegacyTv } from './device';
 import { captionText, hlsRenditions, readTrackText, trackLabel, trackLanguage, type Rendition, type TrackNames } from './player-tracks';
 
 function names(): TrackNames {
@@ -136,21 +137,22 @@ class LocalizedHlsEngine extends HlsJsEngine {
   }
 }
 
-export function hlsPlaybackConfig(constructor: typeof Hls = Hls): Record<string, unknown> {
+export function hlsPlaybackConfig(constructor: typeof Hls = Hls, legacy = isLegacyTv): Record<string, unknown> {
   const defaults = constructor.DefaultConfig;
   const playlistDefault = defaults?.playlistLoadPolicy?.default;
   const fragDefault = defaults?.fragLoadPolicy?.default;
   return {
     lowLatencyMode: false,
-    backBufferLength: 30,
-    maxBufferLength: 30,
-    maxMaxBufferLength: 60,
-    maxBufferSize: 30 * 1024 * 1024,
+    backBufferLength: legacy ? 10 : 30,
+    liveBackBufferLength: legacy ? 0 : 10,
+    maxBufferLength: legacy ? 15 : 30,
+    maxMaxBufferLength: legacy ? 25 : 60,
+    maxBufferSize: (legacy ? 15 : 30) * 1024 * 1024,
     maxBufferHole: 0.8,
     nudgeMaxRetry: 10,
     nudgeOffset: 0.2,
-    liveSyncDurationCount: 4,
-    liveMaxLatencyDurationCount: 10,
+    liveSyncDurationCount: 3,
+    liveMaxLatencyDurationCount: Infinity,
     ...(playlistDefault
       ? {
           playlistLoadPolicy: {

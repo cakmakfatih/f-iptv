@@ -1,5 +1,6 @@
 import { Player, PlayerState, hasHlsJs, loadPrefs, type PlayerOptions, type PlayerErrorInfo, type CaptionTrack, type VideoSource } from 'zapkit-tv/player';
 import { t } from '../i18n';
+import { isLegacyTv } from './device';
 import { trackLanguage } from './player-tracks';
 import { vodSource } from './media';
 
@@ -49,12 +50,14 @@ const PLAYBACK_STALL_MS = 10000;
 const SEEK_STALL_MS = 10000;
 const LIVE_GAP_NUDGE_MS = 2000;
 const LIVE_MAX_GAP_SECONDS = 4;
-const LIVE_STALL_MS = 10000;
-const LIVE_HLS_STALL_MS = 10000;
+const LIVE_STALL_MS = 15000;
+const LIVE_HLS_STALL_MS = 20000;
 const LIVE_STARTUP_STALL_MS = 18000;
 const RETRY_WINDOW_MS = 25000;
+const LIVE_RETRY_WINDOW_MS = 45000;
 const RETRY_DELAY_MS = 2000;
 const RETRY_STALL_MS = 8000;
+const LIVE_RETRY_STALL_MS = 14000;
 const PREMATURE_END_MARGIN_SECONDS = 15;
 const IDLE_REOPEN_MS = 180000;
 
@@ -144,7 +147,8 @@ export class RememberingPlayer extends Player {
         if (!recovery || this.source.peek() !== recovery.source || (!recovery.mode && recovery.pausedAt !== null)) return;
         recovery.mode ??= 'play';
         const now = Date.now();
-        recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null, attempts: 0 };
+        const retryWindow = recovery.source.live ? LIVE_RETRY_WINDOW_MS : RETRY_WINDOW_MS;
+        recovery.retry ??= { deadline: now + retryWindow, nextAt: null, progressFrom: null, attempts: 0 };
         recovery.retry.error = error;
         if (now >= recovery.retry.deadline) {
           this.finishPlaybackRecovery(recovery);
@@ -162,7 +166,8 @@ export class RememberingPlayer extends Player {
           const recovery = this.recovery;
           if (recovery && this.source.peek() === recovery.source && recovery.mode === 'play' && this.isPrematureEnd(recovery)) {
             const now = Date.now();
-            recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null, attempts: 0 };
+            const retryWindow = recovery.source.live ? LIVE_RETRY_WINDOW_MS : RETRY_WINDOW_MS;
+            recovery.retry ??= { deadline: now + retryWindow, nextAt: null, progressFrom: null, attempts: 0 };
             if (now >= recovery.retry.deadline) {
               this.finishPlaybackRecovery(recovery);
             } else {
@@ -268,6 +273,8 @@ export class RememberingPlayer extends Player {
   }
 
   private totalVideoFrames(): number | null {
+    // Legacy Chromium TV hardware planes can stop reporting decoded frame counts while video still plays.
+    if (isLegacyTv) return null;
     const q = (this.video as HTMLVideoElement & { getVideoPlaybackQuality?: () => VideoPlaybackQuality }).getVideoPlaybackQuality;
     if (typeof q !== 'function') return null;
     try {
@@ -309,7 +316,8 @@ export class RememberingPlayer extends Player {
         ? this.engineName.peek() === 'hls.js' ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
         : LIVE_STARTUP_STALL_MS;
     }
-    const stallLimit = retry ? RETRY_STALL_MS : mode === 'seek' ? SEEK_STALL_MS : playbackLimit;
+    const retryLimit = recovery.source.live ? LIVE_RETRY_STALL_MS : RETRY_STALL_MS;
+    const stallLimit = retry ? retryLimit : mode === 'seek' ? SEEK_STALL_MS : playbackLimit;
     const frames = this.totalVideoFrames();
     if (frames !== null && frames > recovery.frames) {
       recovery.frames = frames;
@@ -332,20 +340,22 @@ export class RememberingPlayer extends Player {
       this.finishPlaybackRecovery(recovery);
       return;
     }
-    // Bridge a single buffered PTS hole in live playback without resetting the stall deadline.
-    if (recovery.source.live && mode === 'play' && !this.video.paused && !this.video.seeking
+    // Bridge a single buffered PTS hole on native seekable live playback without fighting hls.js's own gap jumper.
+    if (recovery.source.live && this.engineName.peek() !== 'hls.js' && mode === 'play' && !this.video.paused && !this.video.seeking
         && !recovery.nudgedForStall && now - recovery.lastProgressAt >= LIVE_GAP_NUDGE_MS
         && this.nudgeLiveBufferGap(recovery, time)) {
       return;
     }
     if (!framesFrozen && now - recovery.lastProgressAt < stallLimit) return;
-    recovery.retry ??= { deadline: now + RETRY_WINDOW_MS, nextAt: null, progressFrom: null, attempts: 0 };
+    const retryWindow = recovery.source.live ? LIVE_RETRY_WINDOW_MS : RETRY_WINDOW_MS;
+    recovery.retry ??= { deadline: now + retryWindow, nextAt: null, progressFrom: null, attempts: 0 };
     void this.reopenPlayback(recovery, mode);
   }
 
   private nudgeLiveBufferGap(recovery: PlaybackRecovery, time: number): boolean {
     const buffered = this.video.buffered;
-    if (!buffered || !buffered.length || !Number.isFinite(time)) return false;
+    const seekable = this.video.seekable;
+    if (!buffered || !buffered.length || !seekable || !seekable.length || !Number.isFinite(time)) return false;
     for (let i = 0; i < buffered.length; i++) {
       const start = buffered.start(i);
       const end = buffered.end(i);

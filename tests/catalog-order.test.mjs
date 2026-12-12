@@ -32,14 +32,15 @@ test('movie and series catalogs rank by descending rating across categories, cac
   api.password = 'test';
   try {
     for (const get of [id => api.getVodStreams(id), id => api.getSeriesList(id)]) {
-      for (const category of [undefined, '2']) {
-        const result = await get(category);
-        assert.deepEqual(result.map(row => row.id), expected);
-        assert.equal(result.find(row => row.id === 'highest').category_id, '2');
-        const before = requests;
-        assert.deepEqual((await get(category)).map(row => row.id), expected);
-        assert.equal(requests, before, 'cached catalogs keep the sorted order');
-      }
+      const all = await get(undefined);
+      assert.deepEqual(all.map(row => row.id), expected);
+      const beforeCategory = requests;
+      const filtered = await get('2');
+      assert.deepEqual(filtered.map(row => row.id), expected);
+      assert.equal(filtered.find(row => row.id === 'highest').category_id, '2');
+      assert.equal(requests, beforeCategory, 'filtering a category slices the cached ALL catalog without a network request');
+      assert.deepEqual(await get('99'), []);
+      assert.equal(requests, beforeCategory, 'empty categories also resolve from the in-memory index');
     }
     assert.deepEqual(await api.getVodCategories(), categories);
     assert.deepEqual(await api.getSeriesCategories(), categories);

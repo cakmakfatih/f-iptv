@@ -35,21 +35,32 @@ test('live HLS prefers native playback on TVs and falls back to hls.js when unsu
   } finally { setHlsConstructor(null); }
 });
 
-test('TV hls.js config bounds memory, tolerates IPTV holes and fails dead fragments quickly', () => {
-  const cfg = hlsPlaybackConfig();
+test('TV hls.js config bounds memory, tolerates IPTV holes and adapts buffers for legacy TVs', () => {
+  const cfg = hlsPlaybackConfig(undefined, false);
   assert.equal(cfg.lowLatencyMode, false);
   assert.equal(cfg.backBufferLength, 30);
+  assert.equal(cfg.liveBackBufferLength, 10);
   assert.equal(cfg.maxBufferLength, 30);
   assert.equal(cfg.maxMaxBufferLength, 60);
   assert.equal(cfg.maxBufferSize, 30 * 1024 * 1024);
   assert.equal(cfg.maxBufferHole, 0.8);
   assert.equal(cfg.nudgeMaxRetry, 10);
-  assert.equal(cfg.liveSyncDurationCount, 4);
+  assert.equal(cfg.liveSyncDurationCount, 3);
+  assert.equal(cfg.liveMaxLatencyDurationCount, Infinity);
   assert.equal(cfg.playlistLoadPolicy.default.maxTimeToFirstByteMs, 18000);
   assert.equal(cfg.playlistLoadPolicy.default.timeoutRetry.maxNumRetry, 4);
   assert.equal(cfg.playlistLoadPolicy.default.errorRetry.maxNumRetry, 4);
   assert.equal(cfg.fragLoadPolicy.default.maxTimeToFirstByteMs, 15000);
   assert.equal(cfg.fragLoadPolicy.default.errorRetry.maxNumRetry, 3);
+
+  const legacy = hlsPlaybackConfig(undefined, true);
+  assert.equal(legacy.backBufferLength, 10);
+  assert.equal(legacy.liveBackBufferLength, 0);
+  assert.equal(legacy.maxBufferLength, 15);
+  assert.equal(legacy.maxMaxBufferLength, 25);
+  assert.equal(legacy.maxBufferSize, 15 * 1024 * 1024);
+  assert.equal(legacy.liveSyncDurationCount, 3);
+  assert.equal(legacy.liveMaxLatencyDurationCount, Infinity);
 });
 
 test('LocalizedHlsEngine resets media recovery budget over time without mutating audio codecs', async (context) => {

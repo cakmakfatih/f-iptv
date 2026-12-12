@@ -178,14 +178,15 @@ test('an expired segment and a refused session both retry before showing the pan
   } finally { f.player.destroy(); }
 });
 
-test('a live stall bridges one buffered hole without delaying the 10s reopen and cancels on pause', async (context) => {
+test('native live stall bridges one seekable buffered hole and waits 15s before reopening', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
-  const f = fixture('hls.js');
+  const f = fixture('native');
   const url = 'https://media.test/live.m3u8';
   try {
     await f.player.load({ url, live: true, type: 'hls', metadata: { kind: 'live' } });
     f.video.paused = false;
     f.video.currentTime = 500;
+    f.video.seekable = ranges([490, 508]);
     f.video.dispatchEvent(new Event('playing'));
     f.player.checkPlaybackRecovery();
     f.video.dispatchEvent(new Event('waiting'));
@@ -199,22 +200,65 @@ test('a live stall bridges one buffered hole without delaying the 10s reopen and
 
     // Even if more live ranges arrive while the decoder stays stuck, it does not loop nudges forever.
     f.video.buffered = ranges([501.5, 508]);
-    context.mock.timers.tick(6000);
+    context.mock.timers.tick(11000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 1, 'does not reopen before the 10s limit');
+    assert.equal(f.starts.length, 1, 'does not reopen before the 15s native live limit');
 
     context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.equal(f.starts.length, 2, 'reopens at 10s even after a failed gap nudge');
+    assert.equal(f.starts.length, 2, 'reopens at 15s even after a failed gap nudge');
     assert.equal(f.starts[1].position, 0, 'a new live session starts from the live edge');
 
     f.fail({ code: 'decode', message: 'Lost stream', fatal: true });
     assert.equal(f.player.error.peek(), null);
     f.player.pause();
-    context.mock.timers.tick(35000);
+    context.mock.timers.tick(50000);
     f.player.checkPlaybackRecovery();
     assert.equal(f.starts.length, 2);
+  } finally { f.player.destroy(); }
+});
+
+test('hls.js live stall lets hls.js manage gaps and waits 20s before reopening with a 45s retry window', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture('hls.js');
+  const url = 'https://media.test/live.m3u8';
+  try {
+    await f.player.load({ url, live: true, type: 'hls', metadata: { kind: 'live' } });
+    f.video.paused = false;
+    f.video.currentTime = 500;
+    f.video.seekable = ranges([490, 508]);
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+    f.video.dispatchEvent(new Event('waiting'));
+
+    // Does not externally seek hls.js on buffered holes.
+    f.video.buffered = ranges([495, 500], [500.6, 508]);
+    context.mock.timers.tick(2000);
+    f.player.checkPlaybackRecovery();
+    assert.equal(f.video.currentTime, 500, 'hls.js handles its own live gap nudging');
+
+    // Allows hls.js's 15-18s segment/playlist load policy to finish before tearing down.
+    context.mock.timers.tick(17000);
+    f.player.checkPlaybackRecovery();
+    assert.equal(f.starts.length, 1, 'does not tear down hls.js before 20s');
+
+    context.mock.timers.tick(1000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2, 'reopens hls.js live stream at 20s');
+
+    // Reopened live session resets video clock to 0 while buffering.
+    f.video.currentTime = 0;
+    // Retry attempt gets 14s instead of 8s so slow TVs can re-buffer live MSE.
+    context.mock.timers.tick(10000);
+    f.player.checkPlaybackRecovery();
+    assert.equal(f.starts.length, 2, 'does not abort live retry before 14s');
+    context.mock.timers.tick(4000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 3, 'escalates live retry after 14s');
+    assert.equal(f.player.error.peek(), null, 'still within the 45s live retry window');
   } finally { f.player.destroy(); }
 });
 

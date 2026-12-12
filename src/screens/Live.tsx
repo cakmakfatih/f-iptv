@@ -2,13 +2,15 @@ import { h, Button, Image, VirtualList, focus, useEffect, useMemo, useRef, useSt
 import { Player, PlayerContext, PlayerSurface, PlayerState } from 'zapkit-tv/player';
 import { api, EVENTS, type Category } from '../services/api';
 import { liveSource, type LiveChannel } from '../services/media';
+import { isLegacyTv } from '../services/device';
 import { playerEngine } from '../services/player-engine';
 import { RememberingPlayer } from '../services/remembering-player';
 import { t } from '../i18n';
 import { CategoryList, EmptyState, HintBar, Loading, ScreenHeader, useStartFocus, useWindowEvent, type CategoryItem } from '../components/ui';
 
 const ALL = 'all';
-const PREVIEW_DELAY = 650;
+const PREVIEW_DELAY = isLegacyTv ? 1200 : 650;
+const CATEGORY_DEBOUNCE = isLegacyTv ? 320 : 220;
 // Let single-connection Xtream servers close the preview socket before fullscreen opens.
 const LIVE_HANDOFF_DELAY_MS = 350;
 
@@ -64,7 +66,6 @@ export function Live({ router, entry }: RouteProps) {
 
   const loadChannels = (id: string, keep = false) => {
     const seq = ++loadSeq.current;
-    if (!keep) setChannels(null);
     api.getLiveStreams(id).then((list) => {
       if (seq !== loadSeq.current) return;
       setChannels(list);
@@ -152,14 +153,15 @@ export function Live({ router, entry }: RouteProps) {
       if (c.id === catId) return;
       setCatId(c.id);
       loadChannels(c.id);
-    }, 220);
+    }, CATEGORY_DEBOUNCE);
   };
 
   const watch = (ch: LiveChannel | null) => {
     if (!ch || !channels) return;
     const index = Math.max(0, channels.findIndex((c) => c.stream_id === ch.stream_id));
     const active = preview.source.peek();
-    const canHandoff = !!active && active.id === 'live_' + ch.stream_id && !preview.error.peek()?.fatal;
+    // Legacy Chromium TVs can stall or lose hardware planes when reparenting an active <video>.
+    const canHandoff = !isLegacyTv && !!active && active.id === 'live_' + ch.stream_id && !preview.error.peek()?.fatal;
     if (canHandoff) {
       if (previewTimer.current) clearTimeout(previewTimer.current);
       handedOff.current = true;
@@ -202,6 +204,7 @@ export function Live({ router, entry }: RouteProps) {
             itemSize={88}
             gap={8}
             viewportSize={740}
+            overscan={isLegacyTv ? 1 : 2}
             focusPrefix="channel"
             keyOf={(c) => String(c.stream_id)}
             onFocusIndex={(i) => setCurrent(channels[i])}

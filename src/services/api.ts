@@ -86,6 +86,33 @@ interface CacheEntry {
   text: string;
   post?: (list: any[]) => any[];
   catalogKey?: CatalogKey;
+  byCategory?: Map<string, any[]>;
+}
+
+function categorySlice(entry: CacheEntry, categoryId: string): any[] | null {
+  if (!entry.byCategory) {
+    const map = new Map<string, any[]>();
+    for (const item of entry.data) {
+      const ids = Array.isArray(item?.category_ids) && item.category_ids.length
+        ? item.category_ids
+        : item?.category_id != null && item.category_id !== ''
+          ? [item.category_id]
+          : [];
+      for (const raw of ids) {
+        const key = String(raw);
+        if (!key) continue;
+        let bucket = map.get(key);
+        if (!bucket) {
+          bucket = [];
+          map.set(key, bucket);
+        }
+        bucket.push(item);
+      }
+    }
+    entry.byCategory = map;
+  }
+  if (entry.byCategory.size === 0) return null;
+  return entry.byCategory.get(String(categoryId)) ?? [];
 }
 
 function listEntry(text: string, at: number, post?: CacheEntry['post'], catalogKey?: CatalogKey): CacheEntry | null {
@@ -430,6 +457,14 @@ class ApiService {
   /** Serve saved catalog lists first; concurrent callers share the same read or request. */
   private fetchList(action: string, post?: CacheEntry['post'], categoryId?: string): Promise<any[]> {
     const filtered = !!categoryId && categoryId !== 'all';
+    if (filtered) {
+      const allHit = this.listCache.get(this.base(action));
+      if (allHit && (allHit.catalogKey || Date.now() - allHit.at < LIST_TTL)) {
+        if (allHit.catalogKey && Date.now() - allHit.at >= REFRESH_EVERY) this.scheduleCachedRefresh();
+        const sliced = categorySlice(allHit, categoryId);
+        if (sliced !== null) return Promise.resolve(sliced);
+      }
+    }
     const url = this.base(action) + (filtered ? `&category_id=${encodeURIComponent(categoryId)}` : '');
     const hit = this.listCache.get(url);
     if (hit && (hit.catalogKey || Date.now() - hit.at < LIST_TTL)) {

@@ -28,6 +28,7 @@ import {
   type Router,
 } from 'zapkit-tv';
 import { api } from '../services/api';
+import { isLegacyTv } from '../services/device';
 import { shortDate, timeOfDay } from '../services/format';
 import { LANG_EVENT, getLang, locale, t } from '../i18n';
 
@@ -256,6 +257,7 @@ export function CategoryList(props: {
         itemSize={68}
         gap={6}
         viewportSize={props.height}
+        overscan={isLegacyTv ? 1 : 2}
         focusPrefix={props.focusPrefix}
         initialIndex={initial}
         keyOf={(c) => c.id}

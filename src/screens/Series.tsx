@@ -1,6 +1,7 @@
 import { useRouteHistory } from '../components/route-history';
 import { h, VirtualList, focus, useEffect, useMemo, useRef, useState, type RouteProps } from 'zapkit-tv';
 import { api, EVENTS, type Category } from '../services/api';
+import { isLegacyTv } from '../services/device';
 import { history, type WatchProgressItem } from '../services/history';
 import { formatRating, normalizeSearch, yearOf } from '../services/format';
 import {
@@ -24,6 +25,7 @@ import { ListEditButton, confirmRemoveEntries, entryKey, useListEditing } from '
 
 const CONTINUE = 'continue';
 const ALL = 'all';
+const CATEGORY_DEBOUNCE = isLegacyTv ? 320 : 220;
 
 interface SeriesCard {
   id: string;
@@ -80,10 +82,9 @@ export function Series({ router, entry }: RouteProps) {
   const edit = useListEditing(router, entry);
 
   const loadCats = () => api.getSeriesCategories().then(setServerCats);
-  const loadSeries = (id: string, keep = false) => {
+  const loadSeries = (id: string) => {
     if (id === CONTINUE) return;
     const seq = ++loadSeq.current;
-    if (!keep) setSeries(null);
     api.getSeriesList(id).then((list) => {
       if (seq === loadSeq.current) setSeries(list);
     });
@@ -97,7 +98,7 @@ export function Series({ router, entry }: RouteProps) {
       if (router.current === entry && pendingReload.current) {
         pendingReload.current = false;
         loadCats();
-        loadSeries(catId, true);
+        loadSeries(catId);
       }
     });
     return () => {
@@ -115,7 +116,7 @@ export function Series({ router, entry }: RouteProps) {
       return;
     }
     loadCats();
-    loadSeries(catId, true);
+    loadSeries(catId);
   });
 
   // Continue items saved without a cover: fetch it once from the series info.
@@ -174,7 +175,7 @@ export function Series({ router, entry }: RouteProps) {
       setQuery('');
       setCatId(c.id);
       loadSeries(c.id);
-    }, 220);
+    }, CATEGORY_DEBOUNCE);
   };
 
   const focusGrid = () => focus.focusFirst(document.querySelector('.screen-series .catalog-grid'));
