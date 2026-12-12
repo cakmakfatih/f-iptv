@@ -58,7 +58,7 @@ test('TV hls.js config bounds memory, tolerates IPTV holes and adapts buffers fo
   assert.equal(legacy.liveBackBufferLength, 0);
   assert.equal(legacy.maxBufferLength, 15);
   assert.equal(legacy.maxMaxBufferLength, 25);
-  assert.equal(legacy.maxBufferSize, 15 * 1024 * 1024);
+  assert.equal(legacy.maxBufferSize, 30 * 1024 * 1024);
   assert.equal(legacy.liveSyncDurationCount, 3);
   assert.equal(legacy.liveMaxLatencyDurationCount, Infinity);
 });

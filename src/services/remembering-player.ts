@@ -50,22 +50,28 @@ const PLAYBACK_STALL_MS = 10000;
 const SEEK_STALL_MS = 10000;
 const LIVE_GAP_NUDGE_MS = 2000;
 const LIVE_MAX_GAP_SECONDS = 4;
-const LIVE_STALL_MS = 15000;
-const LIVE_HLS_STALL_MS = 20000;
+const LIVE_STALL_MS = 10000;
+const LIVE_HLS_STALL_MS = 14000;
 const LIVE_STARTUP_STALL_MS = 18000;
 const RETRY_WINDOW_MS = 25000;
 const LIVE_RETRY_WINDOW_MS = 45000;
 const RETRY_DELAY_MS = 2000;
 const RETRY_STALL_MS = 8000;
-const LIVE_RETRY_STALL_MS = 14000;
+const LIVE_RETRY_STALL_MS = 12000;
+const LEGACY_LIVE_REOPEN_DELAY_MS = 400;
 const PREMATURE_END_MARGIN_SECONDS = 15;
 const IDLE_REOPEN_MS = 180000;
+
+export interface RememberingPlayerOptions extends PlayerOptions {
+  liveReopenDelayMs?: number;
+}
 
 type RecoveryMode = 'play' | 'seek';
 
 interface PlaybackRecovery {
   source: VideoSource;
   position: number;
+  everProgressed: boolean;
   lastProgressAt: number | null;
   frames: number;
   lastFrameProgressAt: number | null;
@@ -118,20 +124,24 @@ export class RememberingPlayer extends Player {
   private startupComplete = false;
   private recovery: PlaybackRecovery | null = null;
   private hardReopening = false;
+  private reopenTimer: ReturnType<typeof setTimeout> | null = null;
+  private liveReopenDelayMs: number;
 
-  constructor(options: PlayerOptions = {}) {
+  constructor(options: RememberingPlayerOptions = {}) {
     super(options);
+    this.liveReopenDelayMs = options.liveReopenDelayMs ?? (isLegacyTv ? LEGACY_LIVE_REOPEN_DELAY_MS : 0);
     // The app restores semantic track preferences; disable the SDK's separate language restore.
     (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
     this.preferenceCleanups = [
       this.on('onVideoDataChange', source => {
         if (!this.hardReopening) {
           this.cancelStartup();
+          this.cancelReopenTimer();
           this.startupComplete = false;
           const kind = source?.metadata?.kind;
           const position = this.currentTime.peek();
           this.recovery = source && (source.live || kind === 'series' || kind === 'vod')
-            ? { source, position, mode: null, lastProgressAt: null, frames: 0, lastFrameProgressAt: null, nudgedForStall: false, pausedAt: null, retry: null }
+            ? { source, position, everProgressed: false, mode: null, lastProgressAt: null, frames: 0, lastFrameProgressAt: null, nudgedForStall: false, pausedAt: null, retry: null }
             : null;
         }
         (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
@@ -240,15 +250,24 @@ export class RememberingPlayer extends Player {
     startup?.abort.abort();
   }
 
+  private cancelReopenTimer(): void {
+    if (this.reopenTimer !== null) {
+      clearTimeout(this.reopenTimer);
+      this.reopenTimer = null;
+    }
+  }
+
   pause(): void {
     this.markPlaybackPaused();
     this.cancelStartup();
+    this.cancelReopenTimer();
     super.pause();
   }
 
   stop(): void {
     this.recovery = null;
     this.cancelStartup();
+    this.cancelReopenTimer();
     super.stop();
   }
 
@@ -328,6 +347,7 @@ export class RememberingPlayer extends Player {
     if (mode === 'play' && (state === PlayerState.PLAYING || state === PlayerState.BUFFERING) && !this.video.paused && !this.video.seeking
         && !framesFrozen && Number.isFinite(time) && time > recovery.position + 0.05) {
       recovery.position = time;
+      recovery.everProgressed = true;
       recovery.lastProgressAt = now;
       recovery.nudgedForStall = false;
       if (retry) {
@@ -340,8 +360,8 @@ export class RememberingPlayer extends Player {
       this.finishPlaybackRecovery(recovery);
       return;
     }
-    // Bridge a single buffered PTS hole on native seekable live playback without fighting hls.js's own gap jumper.
-    if (recovery.source.live && this.engineName.peek() !== 'hls.js' && mode === 'play' && !this.video.paused && !this.video.seeking
+    // Bridge a single buffered PTS hole on modern native seekable live playback without fighting hls.js or wedging legacy TV decoders.
+    if (!isLegacyTv && recovery.source.live && this.engineName.peek() !== 'hls.js' && mode === 'play' && !this.video.paused && !this.video.seeking
         && !recovery.nudgedForStall && now - recovery.lastProgressAt >= LIVE_GAP_NUDGE_MS
         && this.nudgeLiveBufferGap(recovery, time)) {
       return;
@@ -383,18 +403,20 @@ export class RememberingPlayer extends Player {
     const attempts = (recovery.retry?.attempts ?? 0) + 1;
     let source = recovery.source;
     const isHls = source.type === 'hls' || /\.m3u8?(\?|$)/i.test(source.url);
-    // Fall back to hls.js if native playback fails to start live or fails to recover after an initial reload.
+    // Keep already-playing native live channels (e.g. 4K HEVC on Chrome 67) on native; only switch to hls.js if native could not start live or on VOD/series retries.
     if (isHls && this.engineName.peek() === 'native' && hasHlsJs() && !source.metadata?.preferHlsJs
-        && ((source.live && recovery.position === 0) || attempts >= 2)) {
+        && ((source.live && !recovery.everProgressed) || (!source.live && attempts >= 2))) {
       source = { ...source, type: 'hls', metadata: { ...source.metadata, preferHlsJs: true } };
       this.source.value = source;
     }
     const retry = recovery.retry && { ...recovery.retry, nextAt: null, progressFrom: null, attempts };
-    this.recovery = {
+    const nextRecovery: PlaybackRecovery = {
       ...recovery, source, position, mode, lastProgressAt: now, frames: 0, lastFrameProgressAt: null,
       nudgedForStall: false, retry, pausedAt: mode === 'seek' ? now : null,
     };
+    this.recovery = nextRecovery;
     this.cancelStartup();
+    this.cancelReopenTimer();
     // Reopening an existing title does not need the extra first-play buffer.
     this.startupComplete = true;
     (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
@@ -402,12 +424,28 @@ export class RememberingPlayer extends Player {
     this.captionTarget = undefined;
     if (this.restoreTimer !== null) clearTimeout(this.restoreTimer);
     this.restoreTimer = null;
-    if (forceHard || attempts >= 2) {
-      // Escalate past in-place reloadSource to a full fresh load (matching exit & reopen).
+    const runFreshLoad = (): Promise<void> => {
       this.hardReopening = true;
       const run = mode === 'play' ? this.load(source, position) : this.cue(source, position);
       this.hardReopening = false;
       return run;
+    };
+    if (source.live && this.liveReopenDelayMs > 0) {
+      // Tear down the stalled decoder and let hardware/single-connection servers release before reopening.
+      super.stop();
+      this.source.value = source;
+      this.state.value = PlayerState.BUFFERING;
+      return new Promise<void>(resolve => {
+        this.reopenTimer = setTimeout(() => {
+          this.reopenTimer = null;
+          if (this.recovery !== nextRecovery) return resolve();
+          void runFreshLoad().then(resolve, () => resolve());
+        }, this.liveReopenDelayMs);
+      });
+    }
+    if (source.live || forceHard || attempts >= 2) {
+      // Live streams and escalated retries do a full fresh load (matching channel switch & reopen).
+      return runFreshLoad();
     }
     return this.reloadSource(position, mode === 'play');
   }
@@ -503,6 +541,7 @@ export class RememberingPlayer extends Player {
   destroy(): void {
     this.recovery = null;
     this.cancelStartup();
+    this.cancelReopenTimer();
     this.episodeRequest++;
     this.episodeAbort?.abort();
     this.captionVersion++;

@@ -13,8 +13,9 @@ const bundle = await build({
 const { RememberingPlayer, setHlsConstructor } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 const settle = () => new Promise(resolve => setTimeout(resolve, 15));
 
-function fixture(engineName = 'fixture') {
+function fixture(engineName = 'fixture', extraOpts = {}) {
   let playCalls = 0;
+  let destroyCalls = 0;
   const starts = [];
   const video = Object.assign(new EventTarget(), {
     setAttribute() {}, removeAttribute() {}, load() {}, pause() {},
@@ -24,7 +25,7 @@ function fixture(engineName = 'fixture') {
   });
   let callbacks;
   let activeAudio;
-  const player = new RememberingPlayer({ video, pauseWhenHidden: false, gapJumping: false, engines: [() => ({
+  const player = new RememberingPlayer({ video, pauseWhenHidden: false, gapJumping: false, ...extraOpts, engines: [() => ({
     name: engineName, async load(_video, source, _start, cb) {
       callbacks = cb;
       starts.push({ url: source.url, position: _start, preferHlsJs: !!source.metadata?.preferHlsJs });
@@ -35,10 +36,10 @@ function fixture(engineName = 'fixture') {
     },
     setAudioTrack(id) { activeAudio = player.audioTracks.peek().find(track => track.id === id); callbacks.audioTrack(activeAudio); },
     async loadCaptionTrack() { return 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nCaption\n'; },
-    destroy() {}, setQuality() {}, setQualityRange() {}, isLive: () => false, seekableRange: () => null,
+    destroy() { destroyCalls++; }, setQuality() {}, setQualityRange() {}, isLive: () => false, seekableRange: () => null,
   })] });
   return {
-    player, video, starts, get playCalls() { return playCalls; }, get activeAudio() { return activeAudio; },
+    player, video, starts, get playCalls() { return playCalls; }, get destroyCalls() { return destroyCalls; }, get activeAudio() { return activeAudio; },
     async open(audio = [], captions = []) {
       await player.cue({ url: 'https://media.test/movie', metadata: { audio, captions } });
       await settle();
@@ -178,8 +179,9 @@ test('an expired segment and a refused session both retry before showing the pan
   } finally { f.player.destroy(); }
 });
 
-test('native live stall bridges one seekable buffered hole and waits 15s before reopening', async (context) => {
+test('native live stall bridges one seekable buffered hole, reopens at 10s and stays on native across retries', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  setHlsConstructor({ isSupported: () => true });
   const f = fixture('native');
   const url = 'https://media.test/live.m3u8';
   try {
@@ -200,26 +202,38 @@ test('native live stall bridges one seekable buffered hole and waits 15s before 
 
     // Even if more live ranges arrive while the decoder stays stuck, it does not loop nudges forever.
     f.video.buffered = ranges([501.5, 508]);
-    context.mock.timers.tick(11000);
+    context.mock.timers.tick(6000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 1, 'does not reopen before the 15s native live limit');
+    assert.equal(f.starts.length, 1, 'does not reopen before the 10s native live limit');
 
     context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.equal(f.starts.length, 2, 'reopens at 15s even after a failed gap nudge');
+    assert.equal(f.starts.length, 2, 'reopens at 10s even after a failed gap nudge');
     assert.equal(f.starts[1].position, 0, 'a new live session starts from the live edge');
+    assert.equal(f.starts[1].preferHlsJs, false, 'already-playing native live stays on native on attempt 1');
+
+    // Attempt 2 also stays on native (protects 4K HEVC channels from falling into Chrome 67 hls.js).
+    f.video.currentTime = 0;
+    context.mock.timers.tick(12000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 3);
+    assert.equal(f.starts[2].preferHlsJs, false, 'already-playing native live never switches to hls.js on attempt 2');
 
     f.fail({ code: 'decode', message: 'Lost stream', fatal: true });
     assert.equal(f.player.error.peek(), null);
     f.player.pause();
     context.mock.timers.tick(50000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 2);
-  } finally { f.player.destroy(); }
+    assert.equal(f.starts.length, 3);
+  } finally {
+    f.player.destroy();
+    setHlsConstructor(null);
+  }
 });
 
-test('hls.js live stall lets hls.js manage gaps and waits 20s before reopening with a 45s retry window', async (context) => {
+test('hls.js live stall lets hls.js manage gaps and waits 14s before reopening with a 45s retry window', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const f = fixture('hls.js');
   const url = 'https://media.test/live.m3u8';
@@ -238,27 +252,51 @@ test('hls.js live stall lets hls.js manage gaps and waits 20s before reopening w
     f.player.checkPlaybackRecovery();
     assert.equal(f.video.currentTime, 500, 'hls.js handles its own live gap nudging');
 
-    // Allows hls.js's 15-18s segment/playlist load policy to finish before tearing down.
-    context.mock.timers.tick(17000);
+    context.mock.timers.tick(11000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 1, 'does not tear down hls.js before 20s');
+    assert.equal(f.starts.length, 1, 'does not tear down hls.js before 14s');
 
     context.mock.timers.tick(1000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.equal(f.starts.length, 2, 'reopens hls.js live stream at 20s');
+    assert.equal(f.starts.length, 2, 'reopens hls.js live stream at 14s');
 
     // Reopened live session resets video clock to 0 while buffering.
     f.video.currentTime = 0;
-    // Retry attempt gets 14s instead of 8s so slow TVs can re-buffer live MSE.
+    // Retry attempt gets 12s so slow TVs can re-buffer live MSE.
     context.mock.timers.tick(10000);
     f.player.checkPlaybackRecovery();
-    assert.equal(f.starts.length, 2, 'does not abort live retry before 14s');
-    context.mock.timers.tick(4000);
+    assert.equal(f.starts.length, 2, 'does not abort live retry before 12s');
+    context.mock.timers.tick(2000);
     f.player.checkPlaybackRecovery();
     await Promise.resolve();
-    assert.equal(f.starts.length, 3, 'escalates live retry after 14s');
+    assert.equal(f.starts.length, 3, 'escalates live retry after 12s');
     assert.equal(f.player.error.peek(), null, 'still within the 45s live retry window');
+  } finally { f.player.destroy(); }
+});
+
+test('live reopen delay tears down the stalled decoder immediately and reopens after the cooldown', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture('native', { liveReopenDelayMs: 30 });
+  const url = 'https://media.test/live4k.m3u8';
+  try {
+    await f.player.load({ url, live: true, type: 'hls', metadata: { kind: 'live' } });
+    f.video.paused = false;
+    f.video.currentTime = 120;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+    f.video.dispatchEvent(new Event('waiting'));
+
+    const beforeDestroy = f.destroyCalls;
+    context.mock.timers.tick(10000);
+    f.player.checkPlaybackRecovery();
+    assert.equal(f.destroyCalls, beforeDestroy + 1, 'tears down the stalled engine immediately');
+    assert.equal(f.starts.length, 1, 'waits for hardware/socket release before reopening');
+    assert.equal(f.player.source.peek()?.url, url, 'keeps source visible during cooldown');
+
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(f.starts.length, 2, 'reopens cleanly after the cooldown');
+    assert.equal(f.starts[1].url, url);
   } finally { f.player.destroy(); }
 });
 

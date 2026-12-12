@@ -147,7 +147,7 @@ export function hlsPlaybackConfig(constructor: typeof Hls = Hls, legacy = isLega
     liveBackBufferLength: legacy ? 0 : 10,
     maxBufferLength: legacy ? 15 : 30,
     maxMaxBufferLength: legacy ? 25 : 60,
-    maxBufferSize: (legacy ? 15 : 30) * 1024 * 1024,
+    maxBufferSize: 30 * 1024 * 1024,
     maxBufferHole: 0.8,
     nudgeMaxRetry: 10,
     nudgeOffset: 0.2,
