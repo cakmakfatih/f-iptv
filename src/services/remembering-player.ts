@@ -1,6 +1,6 @@
 import { Player, PlayerState, hasHlsJs, loadPrefs, type PlayerOptions, type PlayerErrorInfo, type CaptionTrack, type VideoSource } from 'zapkit-tv/player';
 import { t } from '../i18n';
-import { isLegacyTv } from './device';
+import { isLegacyTv, isTvBrowser } from './device';
 import { trackLanguage } from './player-tracks';
 import { vodSource } from './media';
 
@@ -292,8 +292,8 @@ export class RememberingPlayer extends Player {
   }
 
   private totalVideoFrames(): number | null {
-    // Legacy Chromium TV hardware planes can stop reporting decoded frame counts while video still plays.
-    if (isLegacyTv) return null;
+    // TV hardware video planes and native media engines can stop reporting decoded frame counts while video still plays.
+    if (isTvBrowser || this.engineName.peek() === 'native') return null;
     const q = (this.video as HTMLVideoElement & { getVideoPlaybackQuality?: () => VideoPlaybackQuality }).getVideoPlaybackQuality;
     if (typeof q !== 'function') return null;
     try {
@@ -331,7 +331,7 @@ export class RememberingPlayer extends Player {
     }
     let playbackLimit = PLAYBACK_STALL_MS;
     if (recovery.source.live) {
-      playbackLimit = recovery.position > 0
+      playbackLimit = (recovery.everProgressed || recovery.position > 0)
         ? this.engineName.peek() === 'hls.js' ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
         : LIVE_STARTUP_STALL_MS;
     }
@@ -344,6 +344,11 @@ export class RememberingPlayer extends Player {
     }
     const framesFrozen = frames !== null && recovery.frames > 0 && recovery.lastFrameProgressAt !== null
       && now - recovery.lastFrameProgressAt >= stallLimit;
+    // Live PTS discontinuities can reset currentTime backward while playback continues smoothly; re-anchor without extending the stall deadline.
+    if (recovery.source.live && mode === 'play' && !this.video.paused && !this.video.seeking
+        && Number.isFinite(time) && time >= 0 && time < recovery.position - 1) {
+      recovery.position = time;
+    }
     if (mode === 'play' && (state === PlayerState.PLAYING || state === PlayerState.BUFFERING) && !this.video.paused && !this.video.seeking
         && !framesFrozen && Number.isFinite(time) && time > recovery.position + 0.05) {
       recovery.position = time;

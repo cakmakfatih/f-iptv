@@ -7,10 +7,10 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, String(value)),
 } });
 const bundle = await build({
-  stdin: { contents: "export { RememberingPlayer } from './src/services/remembering-player'; export { setHlsConstructor } from 'zapkit-tv/player';", resolveDir: process.cwd() },
+  stdin: { contents: "export { RememberingPlayer } from './src/services/remembering-player'; export { isTvBrowserUserAgent } from './src/services/device'; export { setHlsConstructor } from 'zapkit-tv/player';", resolveDir: process.cwd() },
   bundle: true, platform: 'node', format: 'esm', write: false,
 });
-const { RememberingPlayer, setHlsConstructor } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
+const { RememberingPlayer, isTvBrowserUserAgent, setHlsConstructor } = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'));
 const settle = () => new Promise(resolve => setTimeout(resolve, 15));
 
 function fixture(engineName = 'fixture', extraOpts = {}) {
@@ -561,4 +561,73 @@ test('temporary defaults survive closing the player without replacing the saved 
     await off.open(audio, captions);
     assert.equal(off.player.captionTrack.peek(), null);
   } finally { off.player.destroy(); }
+});
+
+test('native VOD playback ignores frozen totalVideoFrames while currentTime advances and still recovers on real stalls', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture('native');
+  f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 100, droppedVideoFrames: 0 });
+  const url = 'https://media.test/series/member/fixture/10.mp4';
+  try {
+    await f.player.load({ url, type: 'progressive', metadata: { kind: 'series' } }, 0);
+    f.video.paused = false;
+    f.video.currentTime = 120;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+
+    for (let sec = 1; sec <= 15; sec++) {
+      context.mock.timers.tick(1000);
+      f.video.currentTime = 120 + sec;
+      f.player.checkPlaybackRecovery();
+    }
+    assert.equal(f.starts.length, 1, 'native hardware decoder does not reopen while currentTime advances');
+
+    context.mock.timers.tick(10000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2, 'a genuine currentTime stall still reopens native playback');
+    assert.equal(f.starts[1].position, 135);
+  } finally { f.player.destroy(); }
+});
+
+test('live PTS backward reset re-anchors without false reopen while a real freeze at 0 still recovers', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture('native');
+  const url = 'https://media.test/live.m3u8';
+  try {
+    await f.player.load({ url, live: true, type: 'hls', metadata: { kind: 'live' } });
+    f.video.paused = false;
+    f.video.currentTime = 240;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+
+    // PTS discontinuity resets currentTime to 0.5 while live playback keeps advancing smoothly.
+    context.mock.timers.tick(1000);
+    f.video.currentTime = 0.5;
+    f.player.checkPlaybackRecovery();
+    for (let sec = 1; sec <= 12; sec++) {
+      context.mock.timers.tick(1000);
+      f.video.currentTime = 0.5 + sec;
+      f.player.checkPlaybackRecovery();
+    }
+    assert.equal(f.starts.length, 1, 'smooth playback after a live PTS reset does not reopen');
+
+    // A backward drop followed by a true freeze still triggers recovery at 10s.
+    context.mock.timers.tick(1000);
+    f.video.currentTime = 0;
+    f.player.checkPlaybackRecovery();
+    context.mock.timers.tick(9000);
+    f.player.checkPlaybackRecovery();
+    await Promise.resolve();
+    assert.equal(f.starts.length, 2, 'a frozen clock after a backward drop still reopens on schedule');
+  } finally { f.player.destroy(); }
+});
+
+test('isTvBrowserUserAgent matches TV hardware-plane browsers and excludes desktop Chrome', () => {
+  assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 Chrome/111.0.5563.146 Odin/111.5563.5.1 Model/VIDAA-MT9602 VIDAA/9.0'), true);
+  assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (Linux) Cobalt/27.lts.13 (Sagemcom, DI384)'), true);
+  assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (Linux ) Chrome/67.0.3396.99 Model/Vestel-MB230 SmartTvA/3.0.0'), true);
+  assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5)'), true);
+  assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (Web0S; Linux/SmartTV)'), true);
+  assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'), false);
 });
