@@ -127,6 +127,7 @@ class ApiService {
   username = '';
   password = '';
   user: XtreamUser | null = null;
+  private activeProfileId = '';
   private coverCache = new Map<string, string>();
   private listCache = new Map<string, CacheEntry>();
   private inflight = new Map<string, Promise<any[]>>();
@@ -140,9 +141,20 @@ class ApiService {
     return !!(this.serverUrl && this.username);
   }
 
-  /** Stable per-account key (host_port_user) used to scope watch history. */
+  /** Stable per-profile key used to scope watch history; falls back to host_port_user for direct sessions. */
   getAccountKey(): string {
-    return this.accountKeyOf(this.serverUrl, this.username);
+    return this.activeProfileId || this.accountKeyOf(this.serverUrl, this.username);
+  }
+
+  private newProfileId(serverUrl: string, username: string): string {
+    const base = this.accountKeyOf(serverUrl, username);
+    const used = new Set(this.profiles.map((p) => p.id));
+    if (!used.has(base)) return base;
+    const stamp = Date.now().toString(36);
+    let candidate = `${base}_${stamp}`;
+    let n = 2;
+    while (used.has(candidate)) candidate = `${base}_${stamp}_${n++}`;
+    return candidate;
   }
 
   private accountKeyOf(serverUrl: string, username: string): string {
@@ -276,6 +288,7 @@ class ApiService {
   selectProfile(id: string): boolean {
     const p = this.profiles.find((x) => x.id === id);
     if (!p) return false;
+    this.activeProfileId = p.id;
     this.serverUrl = p.serverUrl;
     this.username = p.username;
     this.password = p.password;
@@ -288,25 +301,27 @@ class ApiService {
   /** Removes a saved login. Its local watch history is removed by the caller (history.clearAccount). */
   removeProfile(id: string) {
     const profile = this.profiles.find(p => p.id === id);
-    if (profile) void removeCatalogLists(profile.serverUrl, profile.username);
     this.profiles = this.profiles.filter((p) => p.id !== id);
+    if (this.activeProfileId === id) this.activeProfileId = '';
+    if (profile && !this.profiles.some((p) => p.serverUrl === profile.serverUrl && p.username === profile.username)) {
+      void removeCatalogLists(profile.serverUrl, profile.username);
+    }
     this.persistProfiles();
   }
 
-  private saveSession(serverUrl: string, user: string, pass: string, info: XtreamUser, name?: string, pin?: string) {
+  private saveSession(serverUrl: string, user: string, pass: string, info: XtreamUser, name?: string, pin?: string, targetId?: string) {
     if (this.serverUrl !== serverUrl || this.username !== user || this.password !== pass) {
       this.coverCache.clear();
       this.listCache.clear();
     }
+    const prev = targetId ? this.profiles.find((p) => p.id === targetId) : undefined;
+    const id = prev ? prev.id : this.newProfileId(serverUrl, user);
+    this.activeProfileId = id;
     this.serverUrl = serverUrl;
     this.username = user;
     this.password = pass;
     this.user = info;
-    // Same server + user is the same profile: update it instead of adding another.
-    const id = this.getAccountKey();
-    const prev = this.profiles.find((p) => p.id === id);
-    // A chosen name wins; otherwise the profile keeps its name, or gets the next free "Profile N" (or "Oturum N").
-    // A saved PIN cannot be replaced by adding the same login again; it is changed from the edit screen.
+    // A chosen name wins; otherwise an existing profile keeps its name, and a new one gets the next free auto-name.
     const keptPin = prev && prev.pin ? prev.pin : pin || undefined;
     const profile: Profile = { id, name: (name || '').trim() || (prev ? prev.name : this.autoName()), serverUrl, username: user, password: pass, user: info, addedAt: prev ? prev.addedAt : Date.now() };
     if (keptPin) profile.pin = keptPin;
@@ -316,6 +331,7 @@ class ApiService {
 
   /** Leaves the current profile (it stays saved) and tells the app to show the picker. */
   signOut() {
+    this.activeProfileId = '';
     this.user = null;
     this.serverUrl = '';
     this.username = '';
@@ -370,11 +386,12 @@ class ApiService {
     else delete next.pin;
     if (connectionChanged) {
       const info = await this.checkLogin(sUrl, u, edit.password);
-      const newId = this.accountKeyOf(sUrl, u);
-      if (newId !== id && this.profiles.some((p) => p.id === newId)) throw new Error(t('error.profileExists'));
-      next = { ...next, id: newId, serverUrl: sUrl, username: u, password: edit.password, user: info };
+      next = { ...next, serverUrl: sUrl, username: u, password: edit.password, user: info };
     }
     this.profiles = this.profiles.map((p) => (p.id === id ? next : p));
+    if (connectionChanged && !this.profiles.some((p) => p.serverUrl === prev.serverUrl && p.username === prev.username)) {
+      void removeCatalogLists(prev.serverUrl, prev.username);
+    }
     this.persistProfiles();
     return { id: next.id, connectionChanged };
   }
@@ -436,22 +453,27 @@ class ApiService {
   }
 
   async authenticate(serverUrl?: string, user?: string, pass?: string, name?: string, pin?: string): Promise<XtreamUser> {
+    const isNewProfile = serverUrl !== undefined;
+    const targetId = isNewProfile ? undefined : this.activeProfileId || undefined;
     const sUrl = this.normalizeServerUrl(serverUrl || this.serverUrl);
     const u = user ?? this.username;
     const p = pass ?? this.password;
-    // A new login needs a free slot; signing in again with a saved one only updates it.
-    if (serverUrl !== undefined && this.profiles.length >= MAX_PROFILES && !this.profiles.some((x) => x.id === this.accountKeyOf(sUrl, u))) {
+    // Adding a new profile needs a free slot; background re-checks update the active profile in place.
+    if (isNewProfile && this.profiles.length >= MAX_PROFILES) {
       throw new Error(profileLimitMessage());
     }
+    if (name && this.isNameTaken(name, targetId)) throw new Error(t('error.nameTaken'));
     const userObj = await this.checkLogin(sUrl, u, p);
-    if (name && this.isNameTaken(name, this.accountKeyOf(sUrl, u))) throw new Error(t('error.nameTaken'));
-    this.saveSession(sUrl, u, p, userObj, name, pin);
+    if (!isNewProfile && targetId && this.activeProfileId !== targetId) return userObj;
+    if (isNewProfile && this.profiles.length >= MAX_PROFILES) throw new Error(profileLimitMessage());
+    if (name && this.isNameTaken(name, targetId)) throw new Error(t('error.nameTaken'));
+    this.saveSession(sUrl, u, p, userObj, name, pin, targetId);
     return userObj;
   }
 
   private currentSession(): () => boolean {
-    const { serverUrl, username, password } = this;
-    return () => this.serverUrl === serverUrl && this.username === username && this.password === password;
+    const { activeProfileId, serverUrl, username, password } = this;
+    return () => this.activeProfileId === activeProfileId && this.serverUrl === serverUrl && this.username === username && this.password === password;
   }
 
   /** Serve saved catalog lists first; concurrent callers share the same read or request. */

@@ -54,8 +54,8 @@ export function Login({ router, state }: RouteProps) {
       setStatus({ kind: 'error', text: t('login.pin.invalid') });
       return;
     }
-    // The same account keeps its own entry, so only other profiles' names count.
-    if (api.isNameTaken(name, editing ? editing.id : api.profileIdFor(server, user.trim()))) {
+    // Every profile has its own unique name (when editing, keep the profile's own name allowed).
+    if (api.isNameTaken(name, editing ? editing.id : undefined)) {
       setStatus({ kind: 'error', text: t('error.nameTaken') });
       return;
     }
