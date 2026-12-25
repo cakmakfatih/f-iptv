@@ -138,6 +138,27 @@ function getAll(): WatchProgressItem[] {
   }
 }
 
+function episodeOrder(item: { seasonNum?: number; episodeNum?: number }): [number, number] {
+  const season = Number(item.seasonNum);
+  const episode = Number(item.episodeNum);
+  return [Number.isFinite(season) && season > 0 ? season : 1, Number.isFinite(episode) && episode >= 0 ? episode : 0];
+}
+
+function isAtOrBeforeEpisode(entry: WatchProgressItem, target: ProgressInput): boolean {
+  if (entry.contentId === target.contentId) return true;
+  if (target.streamType !== 'series' || target.seriesId == null || entry.streamType !== 'series') return false;
+  if (String(entry.seriesId) !== String(target.seriesId)) return false;
+  const [es, ee] = episodeOrder(entry);
+  const [ts, te] = episodeOrder(target);
+  return es < ts || (es === ts && ee <= te);
+}
+
+function nextTimestamp(list: WatchProgressItem[]): number {
+  let latest = 0;
+  for (const x of list) if (x.updatedAt > latest) latest = x.updatedAt;
+  return Math.max(Date.now(), latest + 1);
+}
+
 export const history = {
   makeContentId(streamType: 'vod' | 'series', id: string | number, epId?: string | number): string {
     return streamType === 'series' && epId != null ? `series_${id}_ep_${epId}` : `vod_${id}`;
@@ -145,22 +166,48 @@ export const history = {
 
   /**
    * Saves a position, including an episode's initial bookmark. Movies under 3 s
-   * are ignored; completed items (95 % or more) are removed.
+   * are ignored; completed items (95 % or more) clear that item (and any earlier
+   * unfinished episodes of the same series) and atomically bookmark `nextEpisode`
+   * when provided so an abrupt close never resurrects an older episode.
    */
-  saveProgress(item: ProgressInput): void {
+  saveProgress(item: ProgressInput, nextEpisode?: ProgressInput | null): void {
     if (item.streamType !== 'vod' && item.streamType !== 'series') return;
     const cur = Math.floor(item.currentTime || 0);
     if (!isFinite(cur) || cur < 0 || (cur < 3 && item.streamType !== 'series')) return;
+    const all = getAll();
     let dur = Math.floor(item.duration || 0);
     if (dur <= 0 || !isFinite(dur)) {
-      const prev = history.getProgress(item.contentId);
+      const prev = all.find((x) => x.contentId === item.contentId);
       dur = prev?.duration && prev.duration > 0 ? prev.duration : Math.max(cur + 60, 2400);
     }
     const pct = cur === 0 ? 0 : Math.min(100, Math.max(1, Math.round((cur / dur) * 100)));
     if (pct >= 95) {
-      history.clearProgress(item.contentId);
+      const list = all.filter((x) => !isAtOrBeforeEpisode(x, item));
+      if (nextEpisode && nextEpisode.streamType === 'series') {
+        const existing = list.find((x) => x.contentId === nextEpisode.contentId);
+        const rest = existing ? list.filter((x) => x.contentId !== nextEpisode.contentId) : list;
+        const nextDur = existing?.duration && existing.duration > 0 ? existing.duration : Math.max(Math.floor(nextEpisode.duration || 0), 2400);
+        const nextCur = existing ? existing.currentTime : 0;
+        const nextPct = existing ? existing.progressPercent : 0;
+        rest.unshift({
+          ...nextEpisode,
+          accountKey: api.getAccountKey(),
+          serverUrl: api.serverUrl,
+          username: api.username,
+          cover: api.normalizeImageUrl(nextEpisode.cover || existing?.cover || ''),
+          currentTime: nextCur,
+          duration: nextDur,
+          progressPercent: nextPct,
+          updatedAt: nextTimestamp(all),
+        });
+        if (rest.length > MAX_ITEMS) rest.length = MAX_ITEMS;
+        write(rest);
+        return;
+      }
+      write(list);
       return;
     }
+    const list = all.filter((x) => x.contentId !== item.contentId);
     const record: WatchProgressItem = {
       ...item,
       accountKey: api.getAccountKey(),
@@ -170,9 +217,8 @@ export const history = {
       currentTime: cur,
       duration: dur,
       progressPercent: pct,
-      updatedAt: Date.now(),
+      updatedAt: nextTimestamp(all),
     };
-    const list = getAll().filter((x) => x.contentId !== item.contentId);
     list.unshift(record);
     if (list.length > MAX_ITEMS) list.length = MAX_ITEMS;
     write(list);

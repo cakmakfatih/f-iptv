@@ -39,7 +39,7 @@ const ASPECTS: Array<{ fit: string; label: Key }> = [
   { fit: 'fill', label: 'watch.aspect.stretch' },
 ];
 
-const SAVE_EVERY = 30000;
+const SAVE_EVERY = 10000;
 
 /** Progress record for a VOD or episode source; live sources are not saved. */
 function progressFor(src: VideoSource, pos: number, d: number) {
@@ -99,6 +99,17 @@ export function Watch({ router, state }: RouteProps) {
   const last = useRef<{ src: VideoSource | null; t: number; d: number }>({ src: null, t: 0, d: 0 });
   const lastSaved = useRef(0);
 
+  const nextEpisodeFor = (src: VideoSource) => {
+    if (src.metadata?.kind !== 'series') return null;
+    const list = player.playlist.peek();
+    const idx = list.findIndex((item) => item.id === src.id);
+    if (idx < 0 || idx + 1 >= list.length) return null;
+    const next = list[idx + 1];
+    if (next?.metadata?.kind !== 'series') return null;
+    if (String((next.metadata as any).seriesId) !== String((src.metadata as any).seriesId)) return null;
+    return progressFor(next, 0, 0);
+  };
+
   const save = () => {
     const { src } = last.current;
     if (!src) return;
@@ -106,7 +117,7 @@ export function Watch({ router, state }: RouteProps) {
     const t = current ? player.currentTime.peek() : last.current.t;
     const d = current ? player.duration.peek() : last.current.d;
     const rec = progressFor(src, t, d);
-    if (rec) history.saveProgress(rec);
+    if (rec) history.saveProgress(rec, nextEpisodeFor(src));
     lastSaved.current = Date.now();
   };
 
@@ -174,6 +185,7 @@ export function Watch({ router, state }: RouteProps) {
       player.on('onStateChange', (s) => {
         if (s === PlayerState.PAUSED) save();
         if (s === PlayerState.ENDED) {
+          save();
           const src = player.source.peek();
           const meta = (src && src.metadata) || {};
           if ((meta as any).kind === 'series' && !player.hasNext()) toast(t('watch.lastEpisode'), { kind: 'info' });
@@ -181,6 +193,13 @@ export function Watch({ router, state }: RouteProps) {
       }),
       player.on('onSeek', () => save()),
     ];
+
+    // Flush watch progress when the TV app or browser tab is closed or hidden directly.
+    const onUnload = () => save();
+    const onVisibility = () => { if (document.hidden) save(); };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    document.addEventListener('visibilitychange', onVisibility);
 
     const timer = setInterval(() => {
       player.checkPlaybackRecovery();
@@ -195,6 +214,9 @@ export function Watch({ router, state }: RouteProps) {
     return () => {
       cancelled = true;
       clearInterval(timer);
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      document.removeEventListener('visibilitychange', onVisibility);
       offs.forEach((off) => off());
       save();
       if (borrowedPlayer) {

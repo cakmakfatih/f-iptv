@@ -51,6 +51,38 @@ test('movies still require actual viewing before being added to continue watchin
   assert.equal(history.getVodContinueList().length, 1);
 });
 
+test('completing an episode clears older unfinished episodes and atomically bookmarks the next episode', () => {
+  storage.clear();
+  api.serverUrl = 'https://history.test'; api.username = 'test'; api.password = 'test';
+  // Viewer skipped episode 3 at 85% and then finished episode 4 (>= 95%).
+  history.saveProgress(episode('3', 850, 1000));
+  history.saveProgress(episode('4', 500, 1000));
+  history.saveProgress(episode('4', 960, 1000), episode('5', 0, 0));
+
+  const list = history.getSeriesContinueList();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].episodeId, '5', 'abrupt close after finishing ep 4 resumes at ep 5, never stale ep 3');
+  assert.equal(list[0].currentTime, 0);
+  assert.equal(history.getEpisodeProgress('show', '3'), null, 'older unfinished ep 3 is cleared');
+  assert.equal(history.getEpisodeProgress('show', '4'), null, 'completed ep 4 is cleared');
+
+  // Finishing the final episode (no nextEpisode) removes the series instead of resurrecting an older episode.
+  history.saveProgress(episode('5', 800, 1000));
+  history.saveProgress(episode('6', 970, 1000), null);
+  assert.equal(history.getSeriesContinueList().length, 0);
+});
+
+test('completing an episode preserves existing saved progress on the next episode', () => {
+  storage.clear();
+  api.serverUrl = 'https://history.test'; api.username = 'test'; api.password = 'test';
+  history.saveProgress(episode('5', 300, 1000));
+  history.saveProgress(episode('4', 970, 1000), episode('5', 0, 0));
+  const list = history.getSeriesContinueList();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].episodeId, '5');
+  assert.equal(list[0].currentTime, 300, 'existing position on ep 5 is not wiped back to 0');
+});
+
 test('multiple profiles on the same Xtream server and user keep separate IDs, names, and watch histories', async () => {
   storage.clear();
   for (const p of api.listProfiles()) api.removeProfile(p.id);
