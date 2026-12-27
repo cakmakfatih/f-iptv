@@ -21,7 +21,8 @@ export function MovieDetail({ router, entry, params, state }: RouteProps) {
   const details = [yearOf({ ...meta, release_date: meta.release_date || meta.releasedate }) || yearOf(data) || yearOf(supplied), meta.genre || data.genre].filter(Boolean).join(' • ');
   const plot = (meta.plot || meta.description || '').trim() || t('movieDetail.noPlot');
   const saved = history.getProgress(history.makeContentId('vod', id));
-  const ext = data.container_extension || supplied.container_extension || 'mp4';
+  const urlExt = typeof supplied.stream_url === 'string' ? /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(supplied.stream_url)?.[1]?.toLowerCase() : undefined;
+  const ext = data.container_extension || supplied.container_extension || urlExt || 'mp4';
   const nativeContainer = ext === 'mkv' && meta?.video?.codec_name ? 'mkv' : undefined;
   const movie = {
     ...data, ...supplied, stream_id: id, name, stream_icon: cover, container_extension: ext,

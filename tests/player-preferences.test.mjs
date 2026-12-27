@@ -631,3 +631,47 @@ test('isTvBrowserUserAgent matches TV hardware-plane browsers and excludes deskt
   assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (Web0S; Linux/SmartTV)'), true);
   assert.equal(isTvBrowserUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'), false);
 });
+
+test('large VOD seeks pause playback until seeked and canplay so audio and video resume in sync', async () => {
+  const f = fixture('native');
+  let pauseCalls = 0;
+  f.video.pause = () => { pauseCalls++; f.video.paused = true; f.video.dispatchEvent(new Event('pause')); };
+  f.video.duration = 7200;
+  f.player.duration.value = 7200;
+  try {
+    await f.player.load({ url: 'https://media.test/movie.mp4', type: 'progressive', metadata: { kind: 'vod' } }, 0);
+    f.video.paused = false;
+    f.video.readyState = 4;
+    f.video.currentTime = 10;
+    f.video.dispatchEvent(new Event('playing'));
+    f.player.checkPlaybackRecovery();
+
+    const playsBefore = f.playCalls;
+    f.video.readyState = 1;
+    f.video.seeking = true;
+    f.player.seekTo(3300);
+    assert.equal(pauseCalls, 1, 'pauses decoder before applying a large seek');
+    assert.equal(f.video.currentTime, 3300);
+    assert.equal(f.playCalls, playsBefore, 'does not resume before seeked + canplay');
+
+    f.video.seeking = false;
+    f.video.readyState = 2;
+    f.video.dispatchEvent(new Event('seeked'));
+    assert.equal(f.playCalls, playsBefore, 'waits until HAVE_FUTURE_DATA (readyState >= 3)');
+
+    f.video.readyState = 3;
+    f.video.dispatchEvent(new Event('canplay'));
+    assert.equal(f.playCalls, playsBefore + 1, 'resumes playback once audio and video are buffered');
+
+    // User pressing pause during a large seek cancels the automatic resume.
+    f.video.paused = false;
+    f.video.readyState = 4;
+    f.player.seekTo(4500);
+    f.player.pause();
+    const playsAfterPause = f.playCalls;
+    f.video.readyState = 3;
+    f.video.dispatchEvent(new Event('seeked'));
+    f.video.dispatchEvent(new Event('canplay'));
+    assert.equal(f.playCalls, playsAfterPause, 'explicit pause cancels seek auto-resume');
+  } finally { f.player.destroy(); }
+});

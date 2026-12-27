@@ -47,7 +47,10 @@ const STARTUP_BUFFER_SECONDS = 2;
 const STARTUP_KEYFRAME_TOLERANCE_SECONDS = 1.5;
 const STARTUP_LIMIT_MS = 8000;
 const PLAYBACK_STALL_MS = 10000;
+const VOD_STARTUP_STALL_MS = 18000;
 const SEEK_STALL_MS = 10000;
+const LARGE_SEEK_SYNC_SECONDS = 15;
+const SEEK_SYNC_TIMEOUT_MS = 2500;
 const LIVE_GAP_NUDGE_MS = 2000;
 const LIVE_MAX_GAP_SECONDS = 4;
 const LIVE_STALL_MS = 10000;
@@ -125,6 +128,7 @@ export class RememberingPlayer extends Player {
   private recovery: PlaybackRecovery | null = null;
   private hardReopening = false;
   private reopenTimer: ReturnType<typeof setTimeout> | null = null;
+  private seekSyncCleanup: (() => void) | null = null;
   private liveReopenDelayMs: number;
 
   constructor(options: RememberingPlayerOptions = {}) {
@@ -137,6 +141,7 @@ export class RememberingPlayer extends Player {
         if (!this.hardReopening) {
           this.cancelStartup();
           this.cancelReopenTimer();
+          this.cancelSeekSync();
           this.startupComplete = false;
           const kind = source?.metadata?.kind;
           const position = this.currentTime.peek();
@@ -257,10 +262,68 @@ export class RememberingPlayer extends Player {
     }
   }
 
+  private cancelSeekSync(): void {
+    const cleanup = this.seekSyncCleanup;
+    this.seekSyncCleanup = null;
+    cleanup?.();
+  }
+
+  /**
+   * Large VOD/series seeks pause the hardware decoder until seeked + canplay
+   * so video does not race ahead of the audio pipeline after long scrubs.
+   */
+  seekTo(time: number): void {
+    this.cancelSeekSync();
+    const source = this.source.peek();
+    const recovery = this.recovery;
+    const from = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
+    const shouldSync = !!source && !source.live && !this.video.paused && !this.video.ended
+      && recovery?.mode === 'play' && Math.abs(time - from) >= LARGE_SEEK_SYNC_SECONDS;
+    if (!shouldSync) {
+      super.seekTo(time);
+      return;
+    }
+    this.video.pause();
+    super.seekTo(time);
+    this.state.value = PlayerState.BUFFERING;
+    if (recovery) {
+      recovery.mode = 'play';
+      recovery.pausedAt = null;
+      recovery.lastProgressAt = Date.now();
+    }
+    let seekDone = false;
+    let settled = false;
+    const resume = () => {
+      if (settled) return;
+      settled = true;
+      this.cancelSeekSync();
+      if (this.recovery !== recovery || recovery?.mode !== 'play' || this.error.peek()?.fatal) return;
+      void this.video.play().catch(() => {});
+    };
+    const onSeeked = () => {
+      seekDone = true;
+      if (this.video.readyState >= 3) resume();
+    };
+    const onCanPlay = () => {
+      if (seekDone && !this.video.seeking && this.video.readyState >= 3) resume();
+    };
+    const timer = setTimeout(resume, SEEK_SYNC_TIMEOUT_MS);
+    this.video.addEventListener('seeked', onSeeked);
+    this.video.addEventListener('canplay', onCanPlay);
+    this.video.addEventListener('canplaythrough', onCanPlay);
+    this.seekSyncCleanup = () => {
+      clearTimeout(timer);
+      this.video.removeEventListener('seeked', onSeeked);
+      this.video.removeEventListener('canplay', onCanPlay);
+      this.video.removeEventListener('canplaythrough', onCanPlay);
+    };
+  }
+
   pause(): void {
     this.markPlaybackPaused();
     this.cancelStartup();
     this.cancelReopenTimer();
+    this.cancelSeekSync();
     super.pause();
   }
 
@@ -268,6 +331,7 @@ export class RememberingPlayer extends Player {
     this.recovery = null;
     this.cancelStartup();
     this.cancelReopenTimer();
+    this.cancelSeekSync();
     super.stop();
   }
 
@@ -320,7 +384,7 @@ export class RememberingPlayer extends Player {
     const state = this.state.peek();
     const time = this.video.currentTime;
     // Some TV engines silently pause <video> after a reload/seek even while play was requested.
-    if (mode === 'play' && state === PlayerState.BUFFERING && this.video.paused && !this.video.seeking && !this.video.ended && this.video.readyState >= 2) {
+    if (mode === 'play' && !this.seekSyncCleanup && state === PlayerState.BUFFERING && this.video.paused && !this.video.seeking && !this.video.ended && this.video.readyState >= 2) {
       void this.video.play().catch(() => {});
     }
     if (mode === 'seek' && !this.video.seeking && this.video.readyState >= 2 && Math.abs(time - recovery.position) < 1) {
@@ -329,7 +393,7 @@ export class RememberingPlayer extends Player {
       recovery.retry = null;
       return;
     }
-    let playbackLimit = PLAYBACK_STALL_MS;
+    let playbackLimit = recovery.everProgressed ? PLAYBACK_STALL_MS : VOD_STARTUP_STALL_MS;
     if (recovery.source.live) {
       playbackLimit = (recovery.everProgressed || recovery.position > 0)
         ? this.engineName.peek() === 'hls.js' ? LIVE_HLS_STALL_MS : LIVE_STALL_MS
@@ -422,6 +486,7 @@ export class RememberingPlayer extends Player {
     this.recovery = nextRecovery;
     this.cancelStartup();
     this.cancelReopenTimer();
+    this.cancelSeekSync();
     // Reopening an existing title does not need the extra first-play buffer.
     this.startupComplete = true;
     (this as unknown as { prefs: { audioLang: string } }).prefs.audioLang = '';
@@ -539,7 +604,12 @@ export class RememberingPlayer extends Player {
     const version = this.captionVersion;
     await super.setCaptionTrack(id);
     if (version === this.captionVersion && selected && !this.captionTrack.peek()) {
-      await super.setCaptionTrack(fallback && fallback.id !== id ? fallback.id : null);
+      const nextFallback = fallback && fallback.id !== id ? fallback.id : null;
+      this.captionTarget = nextFallback;
+      await super.setCaptionTrack(nextFallback);
+      if (version === this.captionVersion && !this.captionTrack.peek()) {
+        this.captionTarget = undefined;
+      }
     }
   }
 
@@ -547,6 +617,7 @@ export class RememberingPlayer extends Player {
     this.recovery = null;
     this.cancelStartup();
     this.cancelReopenTimer();
+    this.cancelSeekSync();
     this.episodeRequest++;
     this.episodeAbort?.abort();
     this.captionVersion++;

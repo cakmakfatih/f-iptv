@@ -15,13 +15,15 @@ import { hlsRenditions, readTrackResponse } from './player-tracks';
 /** True while the fullscreen player runs; background refreshes wait meanwhile. */
 export const playback = { active: false };
 
+const PROBE_TIMEOUT_MS = 6000;
+
 /** Inspect headers before fetching an HLS manifest without starting a media transfer. */
 async function probeIsHls(url: string, signal?: AbortSignal) {
   const ctrl = new AbortController();
   const abort = () => ctrl.abort();
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) ctrl.abort();
-  const timer = setTimeout(() => ctrl.abort(), 2000);
+  const timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);
   try {
     if (/\.m3u8(\?|$)/i.test(url)) {
       const res = await fetch(url, { signal: ctrl.signal });
@@ -30,6 +32,22 @@ async function probeIsHls(url: string, signal?: AbortSignal) {
       return { hls: true, tracks: hlsRenditions(text, res.url || url) };
     }
     let res = await fetch(url, { method: 'HEAD', signal: ctrl.signal });
+    if (res.status === 405 || res.status === 501) {
+      // Some Xtream/CDN VOD gateways reject HEAD; probe only the leading range without pulling a full media body.
+      const probe = await fetch(url, { headers: { Range: 'bytes=0-65535' }, signal: ctrl.signal });
+      if (!probe.ok) return null;
+      const probeType = (probe.headers.get('content-type') || '').toLowerCase();
+      if (/^(video|audio)\//.test(probeType) && !probeType.includes('mpegurl')) {
+        await probe.body?.cancel();
+        return { hls: false };
+      }
+      const sample = await readTrackResponse(probe);
+      if (sample.trimStart().startsWith('#EXTM3U')) {
+        const full = probe.status === 206 ? await readTrackResponse(await fetch(url, { signal: ctrl.signal })) : sample;
+        return { hls: true, tracks: hlsRenditions(full, probe.url || url) };
+      }
+      return { hls: false };
+    }
     if (!res.ok) return null;
     const type = (res.headers.get('content-type') || '').toLowerCase();
     const hls = type.includes('mpegurl') || /\.m3u8?(\?|$)/i.test(url);

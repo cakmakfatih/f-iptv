@@ -12,10 +12,36 @@ function names(): TrackNames {
   return { original: t('player.original'), audio: t('player.audio'), captions: t('player.captions'), languages };
 }
 
-function renditionHint(track: { lang: string }, index: number, count: number, hints: Rendition[]): Rendition | undefined {
-  const language = trackLanguage(track.lang);
-  const matching = language ? hints.filter(h => h.lang === language) : [];
-  return matching.length === 1 ? matching[0] : count === hints.length ? hints[index] : undefined;
+/**
+ * Matches platform tracks to HLS manifest renditions 1-to-1: unambiguous language
+ * matches claim their hint first so remaining untagged tracks never duplicate or shift labels.
+ */
+function assignRenditionHints(tracks: Array<{ lang: string }>, hints: Rendition[]): Array<Rendition | undefined> {
+  const assigned: Array<Rendition | undefined> = new Array(tracks.length);
+  if (!hints.length) return assigned;
+  const used = new Set<number>();
+  for (let i = 0; i < tracks.length; i++) {
+    const language = trackLanguage(tracks[i].lang);
+    if (!language) continue;
+    const matches: number[] = [];
+    for (let h = 0; h < hints.length; h++) {
+      if (!used.has(h) && hints[h].lang === language) matches.push(h);
+    }
+    if (matches.length === 1) {
+      assigned[i] = hints[matches[0]];
+      used.add(matches[0]);
+    }
+  }
+  const remainingTracks: number[] = [];
+  const remainingHints: number[] = [];
+  for (let i = 0; i < tracks.length; i++) if (!assigned[i]) remainingTracks.push(i);
+  for (let h = 0; h < hints.length; h++) if (!used.has(h)) remainingHints.push(h);
+  if (remainingTracks.length === remainingHints.length) {
+    for (let k = 0; k < remainingTracks.length; k++) {
+      assigned[remainingTracks[k]] = hints[remainingHints[k]];
+    }
+  }
+  return assigned;
 }
 
 function localizedCallbacks(cb: EngineCallbacks, hints: Rendition[], captionHints: Rendition[] = []): EngineCallbacks {
@@ -23,18 +49,59 @@ function localizedCallbacks(cb: EngineCallbacks, hints: Rendition[], captionHint
   return {
     ...cb,
     audioTracks: incoming => {
+      const matched = assignRenditionHints(incoming, hints);
       tracks = incoming.map((track, i) => {
-        const hint = renditionHint(track, i, incoming.length, hints);
+        const hint = matched[i];
         return { ...track, label: trackLabel(track, 'audio', names(), i, hint), isDefault: hint?.isDefault ?? track.isDefault };
       });
       cb.audioTracks(tracks);
     },
     audioTrack: track => cb.audioTrack(track ? tracks.find(t => t.id === track.id) || { ...track, label: trackLabel(track, 'audio', names(), 0) } : null),
-    captionTracks: tracks => cb.captionTracks(tracks.map((track, i) => ({
-      ...track, label: trackLabel(track, 'captions', names(), i),
-      isDefault: (track as CaptionTrack & { isDefault?: boolean }).isDefault ?? renditionHint(track, i, tracks.length, captionHints)?.isDefault,
-    }))),
+    captionTracks: incoming => {
+      const matched = assignRenditionHints(incoming, captionHints);
+      cb.captionTracks(incoming.map((track, i) => ({
+        ...track, label: trackLabel(track, 'captions', names(), i, matched[i]),
+        isDefault: (track as CaptionTrack & { isDefault?: boolean }).isDefault ?? matched[i]?.isDefault,
+      })));
+    },
   };
+}
+
+function waitForNativeReady(video: HTMLVideoElement, signal: AbortSignal, timeoutMs = 1500): Promise<void> {
+  if ((!video.seeking && video.readyState >= 2) || signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      video.removeEventListener('seeked', check);
+      video.removeEventListener('loadeddata', check);
+      video.removeEventListener('canplay', check);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const check = () => { if (!video.seeking && video.readyState >= 2) done(); };
+    const timer = setTimeout(done, timeoutMs);
+    video.addEventListener('seeked', check);
+    video.addEventListener('loadeddata', check);
+    video.addEventListener('canplay', check);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+async function loadManifestVtt(master: string, track: Rendition, index: number, signal: AbortSignal): Promise<string> {
+  let targetUrl = track.url;
+  if (master) {
+    // Refresh only on selection: authenticated manifest URLs can expire during playback, but fall back to the probed URL if refresh fails.
+    try {
+      const response = await readTrackText(master, signal);
+      const current = hlsRenditions(response.body, response.url).captions;
+      const fresh = current.find(t => t.lang === track.lang && t.label === track.label) || current[index];
+      if (fresh?.url) targetUrl = fresh.url;
+    } catch {
+      if (!targetUrl) throw new Error('Subtitle track is unavailable');
+    }
+  }
+  if (!targetUrl) throw new Error('Subtitle track is unavailable');
+  return captionText(targetUrl, signal);
 }
 
 /** Native decoding stays on the TV; manifest subtitles use the SDK's caption renderer. */
@@ -43,8 +110,16 @@ class TvNativeEngine extends NativeEngine {
   private subtitles: Rendition[] = [];
   private captionCache = new Map<string, Promise<string>>();
   private master = '';
+  private live = false;
+  private desiredAudioId: string | null = null;
+  private nativeVideo: HTMLVideoElement | null = null;
+  private nativeCleanups: Array<() => void> = [];
 
   async load(video: HTMLVideoElement, source: VideoSource, startTime: number | undefined, cb: EngineCallbacks): Promise<void> {
+    this.clearNativeCleanups();
+    this.nativeVideo = video;
+    this.live = !!source.live;
+    this.desiredAudioId = null;
     const hints = source.metadata?.hlsTracks as ReturnType<typeof hlsRenditions> | undefined;
     this.master = source.url;
     this.subtitles = source.live ? [] : hints?.captions || [];
@@ -56,33 +131,108 @@ class TvNativeEngine extends NativeEngine {
       ...manifest,
       ...native.filter(track => !this.subtitles.some(hint => hint.lang && hint.lang === trackLanguage(track.lang))),
     ]);
-    await super.load(video, source, startTime, { ...localized, captionTracks });
+    const wrappedCb: EngineCallbacks = { ...localized, captionTracks };
+    // Let NativeEngine register loadedmetadata track discovery before any initial resume seek flushes the TV demuxer.
+    await super.load(video, source, undefined, wrappedCb);
+
+    const on = (event: string, fn: () => void) => {
+      video.addEventListener(event, fn);
+      this.nativeCleanups.push(() => video.removeEventListener(event, fn));
+    };
+
+    if (startTime && startTime > 0) {
+      let applied = false;
+      const applyStart = () => {
+        if (applied) return;
+        if (isFinite(video.duration) || video.seekable?.length) {
+          applied = true;
+          video.currentTime = startTime;
+        }
+      };
+      on('loadedmetadata', applyStart);
+      on('loadeddata', applyStart);
+      on('canplay', applyStart);
+    }
+
+    const resyncTracks = () => {
+      this.syncNativeTracks(wrappedCb);
+      this.reapplyAudioTrack(false);
+    };
+    on('loadeddata', resyncTracks);
+    on('seeked', resyncTracks);
     if (manifest.length) captionTracks([]);
   }
 
+  private syncNativeTracks(cb: EngineCallbacks): void {
+    const base = this as unknown as { syncAudio?: (c: EngineCallbacks) => void; syncText?: (c: EngineCallbacks) => void };
+    base.syncAudio?.(cb);
+    base.syncText?.(cb);
+  }
+
+  private reapplyAudioTrack(alignClock: boolean): void {
+    const v = this.nativeVideo as (HTMLVideoElement & { audioTracks?: ArrayLike<{ id?: string; enabled: boolean }> }) | null;
+    const id = this.desiredAudioId;
+    const list = v?.audioTracks;
+    if (!v || !id || !list || !list.length) return;
+    let found = false;
+    let changed = false;
+    for (let i = 0; i < list.length; i++) {
+      const want = (list[i].id || String(i)) === id;
+      if (want) found = true;
+      if (list[i].enabled !== want) changed = true;
+    }
+    if (!found || !changed) return;
+    for (let i = 0; i < list.length; i++) {
+      list[i].enabled = (list[i].id || String(i)) === id;
+    }
+    // Re-align hardware audio/video PTS after a mid-playback track change so the new language stays in sync.
+    if (alignClock && !this.live && v.readyState >= 2 && !v.seeking && Number.isFinite(v.currentTime) && v.currentTime > 0.2) {
+      try { v.currentTime = v.currentTime; } catch { /* ignore unsupported seek */ }
+    }
+  }
+
+  setAudioTrack(id: string): void {
+    this.desiredAudioId = id;
+    const v = this.nativeVideo as (HTMLVideoElement & { audioTracks?: ArrayLike<{ id?: string; enabled: boolean }> }) | null;
+    const list = v?.audioTracks;
+    let prevActive: string | null = null;
+    if (list && list.length) {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].enabled) { prevActive = list[i].id || String(i); break; }
+      }
+    }
+    super.setAudioTrack(id);
+    if (v && prevActive !== null && prevActive !== id && !this.live && v.readyState >= 2 && !v.seeking && Number.isFinite(v.currentTime) && v.currentTime > 0.2) {
+      try { v.currentTime = v.currentTime; } catch { /* ignore unsupported seek */ }
+    }
+  }
+
   async loadCaptionTrack(id: string): Promise<string> {
-    if (!id.startsWith('hls-caption:')) return super.loadCaptionTrack(id);
+    if (!id.startsWith('hls-caption:')) {
+      if (this.nativeVideo) await waitForNativeReady(this.nativeVideo, this.trackAbort.signal);
+      return super.loadCaptionTrack(id);
+    }
     let pending = this.captionCache.get(id);
     if (!pending) {
-      pending = this.loadManifestCaption(Number(id.slice(12)));
+      const index = Number(id.slice(12));
+      const track = this.subtitles[index];
+      if (!track) throw new Error('Subtitle track is unavailable');
+      pending = loadManifestVtt(this.master, track, index, this.trackAbort.signal);
       this.captionCache.set(id, pending);
       pending.catch(() => this.captionCache.delete(id));
     }
     return pending;
   }
 
-  private async loadManifestCaption(index: number): Promise<string> {
-    const track = this.subtitles[index];
-    if (!track) throw new Error('Subtitle track is unavailable');
-    // Refresh only on selection: authenticated manifest URLs can expire during playback.
-    const response = await readTrackText(this.master, this.trackAbort.signal);
-    const current = hlsRenditions(response.body, response.url).captions;
-    const fresh = current.find(t => t.lang === track.lang && t.label === track.label) || current[index];
-    if (!fresh) throw new Error('Subtitle track is unavailable');
-    return captionText(fresh.url, this.trackAbort.signal);
+  private clearNativeCleanups(): void {
+    for (const off of this.nativeCleanups) off();
+    this.nativeCleanups = [];
   }
 
   destroy(): void {
+    this.clearNativeCleanups();
+    this.nativeVideo = null;
+    this.desiredAudioId = null;
     this.trackAbort.abort();
     this.captionCache.clear();
     super.destroy();
@@ -95,16 +245,23 @@ const MAX_MEDIA_RECOVERIES = 2;
 
 interface RecoverableHls {
   recoverMediaError(): void;
+  subtitleTracks?: Array<{ url?: string; lang?: string; name?: string }>;
 }
 
 class LocalizedHlsEngine extends HlsJsEngine {
   private mediaRecoveriesInWindow = 0;
   private lastMediaRecoveryAt = 0;
+  private trackAbort = new AbortController();
+  private captionCache = new Map<string, Promise<string>>();
+  private subtitles: Rendition[] = [];
+  private master = '';
 
   async load(video: HTMLVideoElement, source: VideoSource, startTime: number | undefined, cb: EngineCallbacks): Promise<void> {
     this.mediaRecoveriesInWindow = 0;
     this.lastMediaRecoveryAt = 0;
+    this.master = source.url;
     const hints = source.metadata?.hlsTracks as ReturnType<typeof hlsRenditions> | undefined;
+    this.subtitles = source.live ? [] : hints?.captions || [];
     const localized = localizedCallbacks(cb, hints?.audio || [], hints?.captions || []);
     return super.load(video, source, startTime, {
       ...localized,
@@ -113,6 +270,24 @@ class LocalizedHlsEngine extends HlsJsEngine {
         localized.error(info);
       },
     });
+  }
+
+  async loadCaptionTrack(id: string): Promise<string> {
+    if (!id.startsWith('hls:')) return super.loadCaptionTrack(id);
+    const index = Number(id.slice(4));
+    const hls = (this as unknown as { hls?: RecoverableHls | null }).hls;
+    const hlsTrack = hls?.subtitleTracks?.[index];
+    const hint = this.subtitles[index];
+    const url = hlsTrack?.url || hint?.url || '';
+    if (!url && !hint) return super.loadCaptionTrack(id);
+    let pending = this.captionCache.get(id);
+    if (!pending) {
+      const rendition: Rendition = hint || { lang: trackLanguage(hlsTrack?.lang || ''), label: hlsTrack?.name || hlsTrack?.lang || '', url };
+      pending = loadManifestVtt(this.master, rendition, index, this.trackAbort.signal);
+      this.captionCache.set(id, pending);
+      pending.catch(() => this.captionCache.delete(id));
+    }
+    return pending;
   }
 
   private recoverMedia(): boolean {
@@ -133,6 +308,8 @@ class LocalizedHlsEngine extends HlsJsEngine {
   destroy(): void {
     this.mediaRecoveriesInWindow = 0;
     this.lastMediaRecoveryAt = 0;
+    this.trackAbort.abort();
+    this.captionCache.clear();
     super.destroy();
   }
 }

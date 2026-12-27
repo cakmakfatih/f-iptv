@@ -191,5 +191,80 @@ test('VOD probing reads full HLS renditions behind MP4 URLs without consuming vi
     };
     assert.equal((await vodSource('https://iptv.test/file.mp4', {})).type, 'progressive');
     assert.deepEqual(requests, ['HEAD']);
+
+    // Servers returning 405 to HEAD fall back to a bounded Range probe and still recover HLS tracks.
+    requests.length = 0;
+    globalThis.fetch = async (_url, init) => {
+      const method = init.method || 'GET';
+      const range = init.headers?.Range || '';
+      requests.push(range ? `${method}:${range}` : method);
+      if (method === 'HEAD') return new Response(null, { status: 405 });
+      if (range) return new Response(master, { status: 206, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
+      return new Response(master, { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
+    };
+    const ranged = await vodSource('https://iptv.test/ranged.mp4', { metadata: { kind: 'vod' } });
+    assert.equal(ranged.type, 'hls');
+    assert.equal(ranged.metadata.hlsTracks.captions.length, 1);
+    assert.deepEqual(requests, ['HEAD', 'GET:bytes=0-65535', 'GET']);
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test('bijective audio hint matching prevents shifted or duplicated labels and reapplies chosen track after seek', async () => {
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (url === 'https://iptv.test/movie.mp4') return new Response(null, { status: 500 });
+    if (url === 'https://iptv.test/probed/tr.m3u8') return new Response('#EXTM3U\n#EXTINF:10,\nhttps://iptv.test/probed/tr.vtt\n#EXT-X-ENDLIST\n');
+    if (url === 'https://iptv.test/probed/tr.vtt') return new Response('WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nSelam\n');
+    throw new Error('Unexpected URL: ' + url);
+  };
+  try {
+    setLang('tr');
+    const v = Object.assign(video(), {
+      readyState: 3, seeking: false, currentTime: 3300,
+      audioTracks: [
+        { id: '0', language: 'und', label: '', enabled: true },
+        { id: '1', language: 'tr', label: '', enabled: false },
+      ],
+    });
+    const source = {
+      url: 'https://iptv.test/movie.mp4',
+      type: 'hls',
+      metadata: {
+        hlsTracks: {
+          audio: [
+            { lang: 'tr', label: 'Turkish', url: '', isDefault: false },
+            { lang: 'en', label: 'English', url: '', isDefault: true },
+          ],
+          captions: [{ lang: 'tr', label: 'Turkish', url: 'https://iptv.test/probed/tr.m3u8', isDefault: true }],
+        },
+      },
+    };
+    const engine = playerEngine(source, v);
+    let audio = [];
+    let captions = [];
+    const noop = () => {};
+    await engine.load(v, source, 3300, {
+      qualities: noop, quality: noop,
+      audioTracks: list => { audio = list; },
+      audioTrack: noop,
+      captionTracks: list => { captions = list; },
+      error: noop, liveEnded: noop, emsg: noop,
+    });
+    // Track 1 matches 'tr' directly; untagged Track 0 claims the remaining 'en' hint instead of duplicating 'Türkçe'.
+    assert.deepEqual(audio.map(t => t.label), ['İngilizce', 'Türkçe']);
+    assert.equal(captions[0].label, 'Türkçe');
+
+    // Selecting Turkish and simulating a TV decoder reverting track flags during seek restores Turkish on seeked.
+    engine.setAudioTrack('1');
+    assert.equal(v.audioTracks[1].enabled, true);
+    v.audioTracks[0].enabled = true;
+    v.audioTracks[1].enabled = false;
+    v.dispatchEvent(new Event('seeked'));
+    assert.equal(v.audioTracks[1].enabled, true, 'chosen audio track is re-applied if TV seek resets it');
+    assert.equal(v.audioTracks[0].enabled, false);
+
+    // Master refresh failure falls back to the probed subtitle URL instead of losing subtitles.
+    assert.match(await engine.loadCaptionTrack(captions[0].id), /Selam/);
+    engine.destroy();
   } finally { globalThis.fetch = oldFetch; }
 });
