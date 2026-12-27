@@ -1,7 +1,7 @@
 import Hls from 'hls.js';
 import { NativeEngine, HlsJsEngine, setHlsConstructor, canPlayNativeHls, hasHlsJs, type EngineFactory, type EngineCallbacks, type VideoSource, type CaptionTrack, type AudioTrack } from 'zapkit-tv/player';
 import { t, type Key } from '../i18n';
-import { isLegacyTv } from './device';
+import { isLegacyTv, isTvBrowser } from './device';
 import { captionText, hlsRenditions, readTrackText, trackLabel, trackLanguage, type Rendition, type TrackNames } from './player-tracks';
 
 function names(): TrackNames {
@@ -140,13 +140,57 @@ class TvNativeEngine extends NativeEngine {
       this.nativeCleanups.push(() => video.removeEventListener(event, fn));
     };
 
+    const syncAfterSeek = (target: number, resumeAfter: boolean, timeoutMs = 2500) => {
+      let seekDone = false;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        video.removeEventListener('seeked', onSeeked);
+        video.removeEventListener('canplay', onCanPlay);
+        video.removeEventListener('canplaythrough', onCanPlay);
+        this.reapplyAudioTrack(false);
+        if (resumeAfter && this.nativeVideo === video && !video.ended && typeof video.play === 'function') {
+          void video.play().catch(() => {});
+        }
+      };
+      const onSeeked = () => {
+        seekDone = true;
+        if (video.readyState >= 3) finish();
+      };
+      const onCanPlay = () => {
+        if (seekDone && !video.seeking && video.readyState >= 3) finish();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      video.addEventListener('seeked', onSeeked);
+      video.addEventListener('canplay', onCanPlay);
+      video.addEventListener('canplaythrough', onCanPlay);
+      this.nativeCleanups.push(() => {
+        done = true;
+        clearTimeout(timer);
+        video.removeEventListener('seeked', onSeeked);
+        video.removeEventListener('canplay', onCanPlay);
+        video.removeEventListener('canplaythrough', onCanPlay);
+      });
+      if (resumeAfter) {
+        try { video.pause(); } catch { /* ignore */ }
+      }
+      video.currentTime = target;
+    };
+
     if (startTime && startTime > 0) {
       let applied = false;
       const applyStart = () => {
         if (applied) return;
         if (isFinite(video.duration) || video.seekable?.length) {
           applied = true;
-          video.currentTime = startTime;
+          const wantPlay = !video.paused && !video.ended;
+          if (wantPlay && typeof video.readyState === 'number') {
+            syncAfterSeek(startTime, true);
+          } else {
+            video.currentTime = startTime;
+          }
         }
       };
       on('loadedmetadata', applyStart);
@@ -169,6 +213,43 @@ class TvNativeEngine extends NativeEngine {
     base.syncText?.(cb);
   }
 
+  private flushAudioSync(v: HTMLVideoElement): void {
+    if (this.live || v.readyState < 2 || v.seeking || !Number.isFinite(v.currentTime) || v.currentTime <= 0.3) return;
+    const wasPlaying = !v.paused && !v.ended;
+    // Use a real non-zero back-step so hardware decoders actually flush stale audio buffers instead of ignoring a no-op seek.
+    const target = Math.max(0, v.currentTime - 0.15);
+    if (!wasPlaying) {
+      try { v.currentTime = target; } catch { /* ignore */ }
+      return;
+    }
+    let seekDone = false;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      v.removeEventListener('seeked', onSeeked);
+      v.removeEventListener('canplay', onCanPlay);
+      v.removeEventListener('canplaythrough', onCanPlay);
+      if (this.nativeVideo === v && !v.ended && typeof v.play === 'function') void v.play().catch(() => {});
+    };
+    const onSeeked = () => { seekDone = true; if (v.readyState >= 3) finish(); };
+    const onCanPlay = () => { if (seekDone && !v.seeking && v.readyState >= 3) finish(); };
+    const timer = setTimeout(finish, 1500);
+    v.addEventListener('seeked', onSeeked);
+    v.addEventListener('canplay', onCanPlay);
+    v.addEventListener('canplaythrough', onCanPlay);
+    this.nativeCleanups.push(() => {
+      done = true;
+      clearTimeout(timer);
+      v.removeEventListener('seeked', onSeeked);
+      v.removeEventListener('canplay', onCanPlay);
+      v.removeEventListener('canplaythrough', onCanPlay);
+    });
+    try { v.pause(); } catch { /* ignore */ }
+    try { v.currentTime = target; } catch { finish(); }
+  }
+
   private reapplyAudioTrack(alignClock: boolean): void {
     const v = this.nativeVideo as (HTMLVideoElement & { audioTracks?: ArrayLike<{ id?: string; enabled: boolean }> }) | null;
     const id = this.desiredAudioId;
@@ -185,10 +266,7 @@ class TvNativeEngine extends NativeEngine {
     for (let i = 0; i < list.length; i++) {
       list[i].enabled = (list[i].id || String(i)) === id;
     }
-    // Re-align hardware audio/video PTS after a mid-playback track change so the new language stays in sync.
-    if (alignClock && !this.live && v.readyState >= 2 && !v.seeking && Number.isFinite(v.currentTime) && v.currentTime > 0.2) {
-      try { v.currentTime = v.currentTime; } catch { /* ignore unsupported seek */ }
-    }
+    if (alignClock) this.flushAudioSync(v);
   }
 
   setAudioTrack(id: string): void {
@@ -202,8 +280,8 @@ class TvNativeEngine extends NativeEngine {
       }
     }
     super.setAudioTrack(id);
-    if (v && prevActive !== null && prevActive !== id && !this.live && v.readyState >= 2 && !v.seeking && Number.isFinite(v.currentTime) && v.currentTime > 0.2) {
-      try { v.currentTime = v.currentTime; } catch { /* ignore unsupported seek */ }
+    if (v && prevActive !== null && prevActive !== id) {
+      this.flushAudioSync(v);
     }
   }
 
@@ -365,7 +443,13 @@ export const playerEngine: EngineFactory = (source, video) => {
   const type = source.type && source.type !== 'auto' ? source.type : /\.mpd$/.test(path) ? 'dash' : /\.m3u8?$/.test(path) ? 'hls' : 'progressive';
   if (type === 'dash') return null;
   if (type === 'hls') {
-    if (source.metadata?.preferHlsJs && hasHlsJs()) return new LocalizedHlsEngine();
+    if (source.metadata?.preferNative) return new TvNativeEngine();
+    const hints = source.metadata?.hlsTracks as ReturnType<typeof hlsRenditions> | undefined;
+    // Multi-audio/subtitle VOD HLS on TV native players (e.g. VIDAA MTK9602) drifts A/V PTS after long seeks; use hls.js MSE when available.
+    const multiTrackVodHls = !source.live && !isLegacyTv && isTvBrowser
+      && !!((hints?.audio?.length || 0) > 0 || (hints?.captions?.length || 0) > 0);
+    const hasSeparateAudio = !source.live && !isLegacyTv && (hints?.audio?.length || 0) > 1;
+    if ((source.metadata?.preferHlsJs || multiTrackVodHls || hasSeparateAudio) && hasHlsJs()) return new LocalizedHlsEngine();
     if (!canPlayNativeHls(video)) return hasHlsJs() ? new LocalizedHlsEngine() : null;
   }
   return new TvNativeEngine();

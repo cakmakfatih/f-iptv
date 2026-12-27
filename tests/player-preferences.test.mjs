@@ -663,6 +663,22 @@ test('large VOD seeks pause playback until seeked and canplay so audio and video
     f.video.dispatchEvent(new Event('canplay'));
     assert.equal(f.playCalls, playsBefore + 1, 'resumes playback once audio and video are buffered');
 
+    // Chained seeks while paused for seek-sync remain synced until the final seek completes.
+    f.video.paused = false;
+    f.video.readyState = 4;
+    f.video.currentTime = 3300;
+    f.player.seekTo(3600);
+    assert.equal(f.video.paused, true);
+    const playsDuringChain = f.playCalls;
+    f.player.seekTo(3900);
+    assert.equal(f.video.currentTime, 3900);
+    assert.equal(f.playCalls, playsDuringChain, 'chained seek stays paused until final target settles');
+    f.video.seeking = false;
+    f.video.readyState = 3;
+    f.video.dispatchEvent(new Event('seeked'));
+    f.video.dispatchEvent(new Event('canplay'));
+    assert.equal(f.playCalls, playsDuringChain + 1, 'chained seek resumes cleanly after final seeked + canplay');
+
     // User pressing pause during a large seek cancels the automatic resume.
     f.video.paused = false;
     f.video.readyState = 4;

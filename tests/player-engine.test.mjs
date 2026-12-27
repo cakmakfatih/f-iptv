@@ -16,6 +16,8 @@ function video() {
     textTracks: [],
     canPlayType: () => 'probably',
     load() { element.dispatchEvent(new Event('loadedmetadata')); },
+    pause() {},
+    play() { return Promise.resolve(); },
     removeAttribute() {},
   });
 }
@@ -27,6 +29,8 @@ test('live HLS prefers native playback on TVs and falls back to hls.js when unsu
   try {
     assert.equal(playerEngine(live, video()).name, 'native');
     assert.equal(playerEngine({ ...live, live: false }, video()).name, 'native');
+    assert.equal(playerEngine({ ...live, live: false, metadata: { hlsTracks: { audio: [{ lang: 'tr', label: 'Turkish', url: '' }, { lang: 'en', label: 'English', url: '' }], captions: [] } } }, video()).name, 'hls.js');
+    assert.equal(playerEngine({ ...live, live: false, metadata: { preferNative: true, hlsTracks: { audio: [{ lang: 'tr', label: 'Turkish', url: '' }, { lang: 'en', label: 'English', url: '' }], captions: [] } } }, video()).name, 'native');
     assert.equal(playerEngine(live, noNativeHls).name, 'hls.js');
     assert.equal(playerEngine({ ...live, metadata: { preferHlsJs: true } }, video()).name, 'hls.js');
     setHlsConstructor({ isSupported: () => false });

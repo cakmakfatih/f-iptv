@@ -50,6 +50,7 @@ const PLAYBACK_STALL_MS = 10000;
 const VOD_STARTUP_STALL_MS = 18000;
 const SEEK_STALL_MS = 10000;
 const LARGE_SEEK_SYNC_SECONDS = 15;
+const NATIVE_TV_RELOAD_SEEK_SECONDS = 120;
 const SEEK_SYNC_TIMEOUT_MS = 2500;
 const LIVE_GAP_NUDGE_MS = 2000;
 const LIVE_MAX_GAP_SECONDS = 4;
@@ -271,14 +272,31 @@ export class RememberingPlayer extends Player {
   /**
    * Large VOD/series seeks pause the hardware decoder until seeked + canplay
    * so video does not race ahead of the audio pipeline after long scrubs.
+   * On TV native decoders, very long jumps (2+ min) reopen a fresh decoder at
+   * the target timestamp so stale pre-seek hardware A/V offsets cannot persist.
    */
   seekTo(time: number): void {
+    const wasSyncPaused = this.seekSyncCleanup !== null;
     this.cancelSeekSync();
     const source = this.source.peek();
     const recovery = this.recovery;
     const from = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0;
-    const shouldSync = !!source && !source.live && !this.video.paused && !this.video.ended
-      && recovery?.mode === 'play' && Math.abs(time - from) >= LARGE_SEEK_SYNC_SECONDS;
+    const isPlaying = (!this.video.paused || wasSyncPaused) && !this.video.ended && recovery?.mode === 'play';
+    const jump = Math.abs(time - from);
+    if (source && !source.live && isPlaying && isTvBrowser && this.engineName.peek() === 'native' && jump >= NATIVE_TV_RELOAD_SEEK_SECONDS) {
+      const r = this.getSeekableRange();
+      let target = time;
+      if (r) target = Math.max(r.start, Math.min(r.end - 0.1, target));
+      else if (this.duration.peek()) target = Math.max(0, Math.min(this.duration.peek() - 0.1, target));
+      if (recovery) {
+        recovery.position = target;
+        recovery.lastProgressAt = Date.now();
+        recovery.pausedAt = null;
+      }
+      void this.reloadSource(target, true);
+      return;
+    }
+    const shouldSync = !!source && !source.live && isPlaying && jump >= LARGE_SEEK_SYNC_SECONDS;
     if (!shouldSync) {
       super.seekTo(time);
       return;
@@ -473,9 +491,13 @@ export class RememberingPlayer extends Player {
     let source = recovery.source;
     const isHls = source.type === 'hls' || /\.m3u8?(\?|$)/i.test(source.url);
     // Keep already-playing native live channels (e.g. 4K HEVC on Chrome 67) on native; only switch to hls.js if native could not start live or on VOD/series retries.
-    if (isHls && this.engineName.peek() === 'native' && hasHlsJs() && !source.metadata?.preferHlsJs
+    if (isHls && this.engineName.peek() === 'native' && hasHlsJs() && !source.metadata?.preferHlsJs && !source.metadata?.preferNative
         && ((source.live && !recovery.everProgressed) || (!source.live && attempts >= 2))) {
       source = { ...source, type: 'hls', metadata: { ...source.metadata, preferHlsJs: true } };
+      this.source.value = source;
+    } else if (isHls && this.engineName.peek() === 'hls.js' && !source.live && !recovery.everProgressed && !source.metadata?.preferNative) {
+      // If MSE/hls.js cannot start a multi-audio VOD HLS (e.g. unsupported HEVC/AC-3 codec), fall back to native decoding.
+      source = { ...source, type: 'hls', metadata: { ...source.metadata, preferHlsJs: false, preferNative: true } };
       this.source.value = source;
     }
     const retry = recovery.retry && { ...recovery.retry, nextAt: null, progressFrom: null, attempts };
